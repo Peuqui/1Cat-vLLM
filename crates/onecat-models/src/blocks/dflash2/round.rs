@@ -205,37 +205,106 @@ impl SharedDFlash2Engine {
     ) -> Result<DFlash2RoundLayout> {
         let layout =
             self.prepare_draft_round(sess, graph_cache, round, bucket_size, d_block_table, stream)?;
+        let draft_count = layout.actual_b * layout.active_k;
+        let use_override = !round.override_draft_tokens.is_empty()
+            && round.override_draft_tokens.len() == draft_count;
 
         self.spec_timer.mark_start(sess, stream)?;
-        if layout.use_graph {
-            let draft_key = spec_graph_key(
-                MTP_DRAFT_GRAPH_BASE,
-                layout.eff_b,
-                layout.active_k,
-                self.shared.steps,
-            );
-            graph_cache.launch(draft_key, stream)?;
+        if use_override {
+            self.spec_timer.mark_after_draft(stream)?;
+            let eff_count = layout.eff_b * layout.active_k;
+            if eff_count > self.h_draft_ids.len() {
+                bail!(
+                    "DFlash2 override draft: eff_b*active_k {eff_count} exceeds h_draft_ids capacity {}",
+                    self.h_draft_ids.len()
+                );
+            }
+            self.h_draft_ids[..draft_count].copy_from_slice(&round.override_draft_tokens);
+            self.h_draft_ids[draft_count..eff_count].fill(0);
+            self.draft_d2h_pending = false;
         } else {
-            self.forward_draft(
-                sess,
-                comm,
-                embed_tokens,
-                lm_head,
-                d_block_table,
-                d_workspace,
-                layout.eff_b,
-                layout.active_k,
-                round.max_kv_len,
-                layout.dst_stride as i32,
-                stream,
-            )?;
+            if layout.use_graph {
+                let draft_key = spec_graph_key(
+                    MTP_DRAFT_GRAPH_BASE,
+                    layout.eff_b,
+                    layout.active_k,
+                    self.shared.steps,
+                );
+                graph_cache.launch(draft_key, stream)?;
+            } else {
+                self.forward_draft(
+                    sess,
+                    comm,
+                    embed_tokens,
+                    lm_head,
+                    d_block_table,
+                    d_workspace,
+                    layout.eff_b,
+                    layout.active_k,
+                    round.max_kv_len,
+                    layout.dst_stride as i32,
+                    stream,
+                )?;
+            }
+            self.spec_timer.mark_after_draft(stream)?;
+            self.read_draft_ids_to_host(layout.eff_b, layout.active_k, stream)?;
         }
-        self.spec_timer.mark_after_draft(stream)?;
-
-        self.read_draft_ids_to_host(layout.eff_b, layout.active_k, stream)?;
         self.fill_verify_meta_slab(gdn_pool, round, layout, true);
         self.upload_verify_meta_slab(layout.has_rope_delta, stream)?;
         Ok(layout)
+    }
+
+    /// If `round.override_draft_tokens` supplies a complete batch (`actual_b * active_k`),
+    /// skips DFlash2 GPU drafting, uploads override draft IDs + verify slab on `copy_stream`,
+    /// and scatters them into the verify token slab (unless captured in `MTP_VERIFY_GRAPH`).
+    pub fn try_apply_override_draft_zero_bubble(
+        &mut self,
+        sess: &Session,
+        gdn_pool: Option<&HybridGdnPool>,
+        round: &MtpRoundInput,
+        layout: DFlash2RoundLayout,
+        scatter_in_verify_graph: bool,
+        stream: OnecatStream,
+    ) -> Result<bool> {
+        let draft_count = layout.actual_b * layout.active_k;
+        if round.override_draft_tokens.is_empty()
+            || round.override_draft_tokens.len() != draft_count
+        {
+            return Ok(false);
+        }
+        let copy_stream = sess.copy_stream();
+        self.ver_meta_safe_ev.record(stream)?;
+        self.spec_timer.mark_start(sess, stream)?;
+        self.spec_timer.mark_after_draft(stream)?;
+        let eff_count = layout.eff_b * layout.active_k;
+        if eff_count > self.h_draft_ids.len() {
+            bail!(
+                "DFlash2 override draft: eff_b*active_k {eff_count} exceeds h_draft_ids capacity {}",
+                self.h_draft_ids.len()
+            );
+        }
+        self.h_draft_ids[..draft_count].copy_from_slice(&round.override_draft_tokens);
+        self.h_draft_ids[draft_count..eff_count].fill(0);
+        self.draft_d2h_pending = false;
+        self.fill_verify_meta_slab(gdn_pool, round, layout, false);
+        ops_mem::stream_wait_event(copy_stream, &self.ver_meta_safe_ev)?;
+        self.upload_verify_meta_slab(layout.has_rope_delta, copy_stream)?;
+        // An override is a chain even if the previous graph replay chose a tree.
+        if let Some(tree) = self
+            .tree
+            .as_mut()
+            .filter(|t| t.grows(layout.eff_b, layout.active_k))
+        {
+            tree.choose(false, layout.actual_b, layout.eff_b, copy_stream)?;
+        }
+        self.d_draft_out_ids
+            .copy_from_host_slice(&self.h_draft_ids[..eff_count], copy_stream)?;
+        self.ver_meta_h2d_done_ev.record(copy_stream)?;
+        ops_mem::stream_wait_event(stream, &self.ver_meta_h2d_done_ev)?;
+        if !(layout.use_graph && scatter_in_verify_graph) {
+            self.scatter_draft_tokens_to_verify(layout.eff_b, layout.active_k, stream)?;
+        }
+        Ok(true)
     }
 
     /// Scatters `d_draft_out_ids` (`[eff_b, active_k]`) directly into verify token slab slot 0
@@ -293,6 +362,16 @@ impl SharedDFlash2Engine {
     ) -> Result<DFlash2RoundLayout> {
         let layout =
             self.prepare_draft_round(sess, graph_cache, round, bucket_size, d_block_table, stream)?;
+        if self.try_apply_override_draft_zero_bubble(
+            sess,
+            gdn_pool,
+            round,
+            layout,
+            scatter_in_verify_graph,
+            stream,
+        )? {
+            return Ok(layout);
+        }
         let copy_stream = sess.copy_stream();
 
         self.ver_meta_safe_ev.record(stream)?;

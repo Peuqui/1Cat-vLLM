@@ -7,11 +7,12 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
+use onecat_plan::FP8_BLOCK;
 use serde_json::json;
 
 use super::tests::{TmpGuard, bf16, write_st};
 use super::*;
-use crate::fp8_block128::{FP8_BLOCK, Fp8Block128Weight};
+use crate::fp8_block128::Fp8Block128Weight;
 use crate::onecw_writer::{OnecwFile, OnecwWriter};
 
 const NAN_CODE_MASK: u8 = 0x7F;

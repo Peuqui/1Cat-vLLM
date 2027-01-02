@@ -362,6 +362,13 @@ pub(crate) fn resolve_spec(
                 )
             }
         }
+        ModelFamily::Glm5Next => (
+            AccelDecision::fallback(
+                SpecAccelPolicy::None,
+                "GLM-5.3 has no speculative drafter yet",
+            ),
+            0,
+        ),
         ModelFamily::Inkling2 | ModelFamily::Qwen35Dense | ModelFamily::Gemma4 => {
             let mode = spec_mode_label(config, model_cfg, k);
             (

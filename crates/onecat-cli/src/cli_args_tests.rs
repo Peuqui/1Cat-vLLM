@@ -11,6 +11,26 @@ use super::{
     resolve_bench_max_context, resolve_explicit_or_auto_concurrency,
 };
 
+impl super::SchedulerCliArgs {
+    fn into_policy_config(self) -> anyhow::Result<onecat_plan::SchedulerPolicyConfig> {
+        self.into_policy_config_with_hicache(None)
+    }
+}
+
+#[test]
+fn ngram_cascade_is_opt_in() {
+    for enabled in [false, true] {
+        let mut args = vec!["onecat", "serve", "--model", "m"];
+        if enabled {
+            args.push("--ngram-spec");
+        }
+        let Commands::Serve { scheduler, .. } = Cli::try_parse_from(args).unwrap().command else {
+            panic!("missing serve command")
+        };
+        assert_eq!(scheduler.into_policy_config().unwrap().ngram_spec, enabled);
+    }
+}
+
 #[test]
 fn verify_fixed_width_is_local_only() {
     let args = ["onecat", "verify", "--model", "m", "--no-spec-dynamic"];
@@ -727,4 +747,29 @@ fn embed_on_host_is_off_by_default_and_set_by_the_flag() {
     };
     assert!(!parse(&[]));
     assert!(parse(&["--embed-on-host"]));
+}
+
+#[test]
+fn ple_rowcache_mb_defaults_to_zero_and_parses_across_plan_bench_serve() {
+    for command in ["plan", "bench", "serve"] {
+        let parse = |extra: &[&str]| {
+            let args = ["onecat", command, "--model", "/models/qwen"]
+                .into_iter()
+                .chain(extra.iter().copied());
+            match Cli::try_parse_from(args).unwrap().command {
+                Commands::Plan {
+                    ple_rowcache_mb, ..
+                }
+                | Commands::Bench {
+                    ple_rowcache_mb, ..
+                }
+                | Commands::Serve {
+                    ple_rowcache_mb, ..
+                } => ple_rowcache_mb,
+                other => panic!("unexpected command for `{command}`: {other:?}"),
+            }
+        };
+        assert_eq!(parse(&[]), 0, "{command}");
+        assert_eq!(parse(&["--ple-rowcache-mb", "512"]), 512, "{command}");
+    }
 }

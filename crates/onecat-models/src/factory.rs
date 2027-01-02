@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use onecat_ops::Session;
 use onecat_plan::{ModelConfig, ModelFamily, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
@@ -79,6 +79,7 @@ pub fn build_model_runner(
             let runner = GlmLoopRank::new_with_pp(sess, arena, model_cfg, plan, rank, None)?;
             Ok(Box::new(runner))
         }
+        ModelFamily::Glm5Next => bail!("GLM-5.3 has no model runner yet"),
         ModelFamily::Gemma4 => {
             let runner = Gemma4Rank::new(sess, arena, model_cfg, plan, rank)?;
             Ok(Box::new(runner))

@@ -10,6 +10,11 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::config_detect::{detect_family, detect_quant_scheme};
+use crate::glm_config_check::check_glm_config;
+use crate::layer_types::{parse_dense_mlp_layers, parse_layer_types};
+use crate::quantized_layers::QuantizedLayers;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelFamily {
@@ -21,6 +26,8 @@ pub enum ModelFamily {
     Gemma4,
     Mistral5,
     MuseGlimmer,
+    /// GLM-5.3-Flash: Kimi Delta Attention + sparse MLA (NoPE) hybrid with mHC and MoE.
+    Glm5Next,
 }
 
 impl ModelFamily {
@@ -34,6 +41,7 @@ impl ModelFamily {
             Self::Gemma4 => "gemma4",
             Self::Mistral5 => "mistral5",
             Self::MuseGlimmer => "muse_glimmer",
+            Self::Glm5Next => "glm5_next",
         }
     }
 }
@@ -47,6 +55,8 @@ pub enum LayerKind {
     MlaAttention,
     MoeFfn,
     DenseFfn,
+    /// Kimi Delta Attention (`linear_attention` of GLM-5.3): gated delta rule with a per-channel gate.
+    KdaAttention,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +112,11 @@ pub struct ModelConfig {
     pub quant_scheme: QuantScheme,
     #[serde(default)]
     pub quant_bits_per_weight: f32,
+    /// Per-module weight formats of the checkpoint (`quantization_config.quantized_layers`).
+    /// Read for GLM-5.3 only, whose pack holds each tensor in its own format; empty for the
+    /// other families, which `quant_scheme` describes as a whole.
+    #[serde(default)]
+    pub quantized_layers: QuantizedLayers,
     pub vocab_size: usize,
     #[serde(default)]
     pub unpadded_vocab_size: usize,
@@ -138,6 +153,24 @@ pub struct ModelConfig {
     pub linear_key_head_dim: usize,
     pub linear_value_head_dim: usize,
     pub linear_conv_kernel_dim: usize,
+    /// MLA geometry (`q_lora_rank`, `kv_lora_rank`, `qk_nope_head_dim`, `v_head_dim`; 0 for
+    /// families without MLA).
+    #[serde(default)]
+    pub mla_q_lora_rank: usize,
+    #[serde(default)]
+    pub mla_kv_lora_rank: usize,
+    #[serde(default)]
+    pub mla_qk_nope_head_dim: usize,
+    #[serde(default)]
+    pub mla_v_head_dim: usize,
+    /// Sparse indexer of the MLA layers (`index_head_dim`, `index_n_heads`, `index_kpool`:
+    /// tokens per pooled key; 0 when absent).
+    #[serde(default)]
+    pub index_head_dim: usize,
+    #[serde(default)]
+    pub index_n_heads: usize,
+    #[serde(default)]
+    pub index_kpool: usize,
 
     // MoE parameters
     pub num_experts: usize,
@@ -146,6 +179,11 @@ pub struct ModelConfig {
     pub shared_expert_intermediate_size: usize,
     pub norm_topk_prob: bool,
     pub decoder_sparse_step: usize,
+    /// Per layer: `true` when the feed-forward block is dense (`mlp_layer_types` of GLM-5.3 lists
+    /// its first layers as dense). Read for GLM-5.3 only; empty for the other families, whose
+    /// layers follow `num_experts`.
+    #[serde(default)]
+    pub dense_mlp_layers: Vec<bool>,
     /// Enables default MoE Decode Context Parallelism (DCP) when `num_kv_heads < tp_size`.
     /// Defaults to `true`; can be explicitly disabled via `"dcp_enabled": false` in config.json.
     #[serde(default = "default_dcp_enabled")]
@@ -237,6 +275,9 @@ impl ModelConfig {
             cfg.eos_token_ids = match cfg.family {
                 ModelFamily::Mistral5 => vec![2],
                 ModelFamily::MuseGlimmer => vec![200_001, 200_008],
+                ModelFamily::Glm5Next => bail!(
+                    "Glm5Next: 'eos_token_id' is missing in config.json and generation_config.json"
+                ),
                 // Safe Qwen3.5/3.8 defaults (<|im_end|>, <|endoftext|>)
                 _ => vec![248046, 248044, 151645, 151643],
             };
@@ -264,6 +305,9 @@ impl ModelConfig {
 
         let num_experts = get_usize(text, "num_experts", get_usize(text, "n_routed_experts", 0));
         let family = detect_family(&architecture, &model_type, num_experts);
+        if family == ModelFamily::Glm5Next {
+            check_glm_config(root, text)?;
+        }
         let arch_lc = architecture.to_ascii_lowercase();
         let mt_lc = model_type.to_ascii_lowercase();
         let is_hybrid_qwen35 = family == ModelFamily::Qwen35Dense
@@ -298,11 +342,17 @@ impl ModelConfig {
                 });
         let num_attention_heads = get_usize(text, "num_attention_heads", 24);
         let num_key_value_heads = get_usize(text, "num_key_value_heads", 4);
-        let head_dim = get_usize(
-            text,
-            "head_dim",
-            hidden_size.checked_div(num_attention_heads).unwrap_or(256),
-        );
+        let head_dim = if family == ModelFamily::Glm5Next {
+            // MLA: `head_dim` is 0 in the checkpoint. The per-head query/key width is the NoPE
+            // width, as the reference derives `qk_head_dim` (no RoPE part).
+            get_usize(text, "qk_nope_head_dim", 0)
+        } else {
+            get_usize(
+                text,
+                "head_dim",
+                hidden_size.checked_div(num_attention_heads).unwrap_or(256),
+            )
+        };
         let rms_norm_eps = get_f64(text, "rms_norm_eps", 1e-6) as f32;
         let max_position_embeddings = get_usize(text, "max_position_embeddings", 262144);
         let tie_word_embeddings = text
@@ -332,7 +382,10 @@ impl ModelConfig {
                 1.0
             });
 
-        let rotary_dim = if partial_rotary_factor <= 0.0 {
+        let rotary_dim = if family == ModelFamily::Glm5Next {
+            // NoPE: positions never enter the attention (`qk_rope_head_dim` 0).
+            get_usize(text, "qk_rope_head_dim", 0)
+        } else if partial_rotary_factor <= 0.0 {
             0
         } else {
             let raw = ((head_dim as f64) * partial_rotary_factor).round() as usize;
@@ -392,11 +445,40 @@ impl ModelConfig {
         let layer_types =
             parse_layer_types(root, text, num_hidden_layers, family, is_hybrid_qwen35)?;
 
-        let linear_num_key_heads = get_usize(text, "linear_num_key_heads", 16);
-        let linear_num_value_heads = get_usize(text, "linear_num_value_heads", 48);
-        let linear_key_head_dim = get_usize(text, "linear_key_head_dim", 128);
-        let linear_value_head_dim = get_usize(text, "linear_value_head_dim", 128);
-        let linear_conv_kernel_dim = get_usize(text, "linear_conv_kernel_dim", 4);
+        // GLM-5.3 keeps its KDA numbers in `linear_attn_config`: key and value heads are the same.
+        let kda = text
+            .get("linear_attn_config")
+            .filter(|_| family == ModelFamily::Glm5Next);
+        let linear_source = kda.unwrap_or(text);
+        let (heads_key, heads_value, dim_key, dim_value, conv_key) = if kda.is_some() {
+            (
+                "num_heads",
+                "num_heads",
+                "head_dim",
+                "head_dim",
+                "short_conv_kernel_size",
+            )
+        } else {
+            (
+                "linear_num_key_heads",
+                "linear_num_value_heads",
+                "linear_key_head_dim",
+                "linear_value_head_dim",
+                "linear_conv_kernel_dim",
+            )
+        };
+        let linear_num_key_heads = get_usize(linear_source, heads_key, 16);
+        let linear_num_value_heads = get_usize(linear_source, heads_value, 48);
+        let linear_key_head_dim = get_usize(linear_source, dim_key, 128);
+        let linear_value_head_dim = get_usize(linear_source, dim_value, 128);
+        let linear_conv_kernel_dim = get_usize(linear_source, conv_key, 4);
+        let mla_q_lora_rank = get_usize(text, "q_lora_rank", 0);
+        let mla_kv_lora_rank = get_usize(text, "kv_lora_rank", 0);
+        let mla_qk_nope_head_dim = get_usize(text, "qk_nope_head_dim", 0);
+        let mla_v_head_dim = get_usize(text, "v_head_dim", 0);
+        let index_head_dim = get_usize(text, "index_head_dim", 0);
+        let index_n_heads = get_usize(text, "index_n_heads", 0);
+        let index_kpool = get_usize(text, "index_kpool", 0);
 
         let num_experts_per_tok =
             get_usize(text, "num_experts_per_tok", get_usize(text, "top_k", 8));
@@ -409,13 +491,32 @@ impl ModelConfig {
                 512
             },
         );
-        let shared_expert_intermediate_size =
-            get_usize(text, "shared_expert_intermediate_size", 512);
+        // A GLM-5.3 checkpoint states its shared experts as a count of `moe_intermediate_size`
+        // blocks. Every other family keeps the default it had: a DeepSeek-V4 config carries
+        // `n_shared_experts` too, and its plans must not change with this key.
+        let glm_shared_experts = text
+            .get("n_shared_experts")
+            .and_then(|v| v.as_u64())
+            .filter(|_| family == ModelFamily::Glm5Next);
+        let default_shared_inter = match glm_shared_experts {
+            Some(n) => moe_intermediate_size * n as usize,
+            None => 512,
+        };
+        let shared_expert_intermediate_size = get_usize(
+            text,
+            "shared_expert_intermediate_size",
+            default_shared_inter,
+        );
         let norm_topk_prob = text
             .get("norm_topk_prob")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         let decoder_sparse_step = get_usize(text, "decoder_sparse_step", 1);
+        let dense_mlp_layers = if family == ModelFamily::Glm5Next {
+            parse_dense_mlp_layers(text, num_hidden_layers)?
+        } else {
+            Vec::new()
+        };
         let dcp_enabled = text
             .get("dcp_enabled")
             .or_else(|| root.get("dcp_enabled"))
@@ -443,6 +544,11 @@ impl ModelConfig {
         }
 
         let (quant_scheme, quant_bits_per_weight) = detect_quant_scheme(root, text);
+        let quantized_layers = if family == ModelFamily::Glm5Next {
+            QuantizedLayers::parse(root, text, num_hidden_layers)?
+        } else {
+            QuantizedLayers::default()
+        };
 
         let bos_token_id = text
             .get("bos_token_id")
@@ -474,6 +580,7 @@ impl ModelConfig {
             model_type,
             quant_scheme,
             quant_bits_per_weight,
+            quantized_layers,
             vocab_size,
             unpadded_vocab_size,
             hidden_size,
@@ -502,12 +609,20 @@ impl ModelConfig {
             linear_key_head_dim,
             linear_value_head_dim,
             linear_conv_kernel_dim,
+            mla_q_lora_rank,
+            mla_kv_lora_rank,
+            mla_qk_nope_head_dim,
+            mla_v_head_dim,
+            index_head_dim,
+            index_n_heads,
+            index_kpool,
             num_experts,
             num_experts_per_tok,
             moe_intermediate_size,
             shared_expert_intermediate_size,
             norm_topk_prob,
             decoder_sparse_step,
+            dense_mlp_layers,
             dcp_enabled,
             mtp_num_hidden_layers,
             hybrid_layer_pattern: String::new(),
@@ -574,211 +689,7 @@ fn default_dcp_enabled() -> bool {
     true
 }
 
-fn detect_family(arch: &str, model_type: &str, num_experts: usize) -> ModelFamily {
-    let a = arch.to_ascii_lowercase();
-    let m = model_type.to_ascii_lowercase();
-    if a.contains("mistral5")
-        || m.contains("mistral5")
-        || a.contains("nemochonk")
-        || m.contains("nemochonk")
-    {
-        ModelFamily::Mistral5
-    } else if a.contains("gemma4") || m.contains("gemma4") {
-        ModelFamily::Gemma4
-    } else if a.contains("muse_glimmer")
-        || a.contains("museglimmer")
-        || m.contains("muse_glimmer")
-        || m.contains("museglimmer")
-    {
-        ModelFamily::MuseGlimmer
-    } else if a.contains("qwen4")
-        || m.contains("qwen4")
-        || ((a.contains("qwen3_5")
-            || a.contains("qwen3_6")
-            || m.contains("qwen3_5")
-            || m.contains("qwen3_6"))
-            && num_experts > 0)
-    {
-        ModelFamily::Qwen4Moe
-    } else if a.contains("glm_loop") || a.contains("glmloop") || m.contains("glm_loop") {
-        ModelFamily::GlmLoop
-    } else if a.contains("deepseek") || m.contains("deepseek") {
-        ModelFamily::DeepseekV41
-    } else if a.contains("inkling") || m.contains("inkling") {
-        ModelFamily::Inkling2
-    } else {
-        ModelFamily::Qwen35Dense
-    }
-}
-
-fn detect_quant_scheme(root: &Value, text: &Value) -> (QuantScheme, f32) {
-    let qc = root
-        .get("quantization_config")
-        .or_else(|| text.get("quantization_config"));
-    let Some(qc) = qc else {
-        return (QuantScheme::Fp16, 16.0);
-    };
-    let method = qc
-        .get("quant_method")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let bits = qc.get("bits").and_then(Value::as_u64);
-    let avg_bpw = qc
-        .get("avg_bits_per_weight")
-        .and_then(Value::as_f64)
-        .map(|v| v as f32)
-        .filter(|&v| v > 0.0);
-
-    match method.as_str() {
-        "gguf" => return (QuantScheme::GgufNative, avg_bpw.unwrap_or(4.5)),
-        "awq" => {
-            return if bits == Some(8) {
-                (QuantScheme::W8A16, 8.25)
-            } else {
-                (QuantScheme::Awq, 4.25)
-            };
-        }
-        "gptq" | "gptq_v2" | "gptq_marlin" => {
-            return if bits == Some(8) {
-                (QuantScheme::W8A16, 8.25)
-            } else {
-                (QuantScheme::Gptq, 4.25)
-            };
-        }
-        "w4a16" | "int4" => return (QuantScheme::W4A16, 4.25),
-        "w8a16" => return (QuantScheme::W8A16, 8.25),
-        _ => {}
-    }
-
-    let s = qc.to_string().to_ascii_lowercase();
-    if s.contains("nvfp4") {
-        let bpw = if detect_compressed_tensors_fp8(qc).is_some() {
-            5.8
-        } else {
-            4.5
-        };
-        (QuantScheme::Nvfp4, bpw)
-    } else if s.contains("mxfp4") || (s.contains("ue8m0") && s.contains("fp4")) {
-        (QuantScheme::Mxfp4, 4.5)
-    } else if s.contains("fp4") {
-        (QuantScheme::Nvfp4, 4.5)
-    } else if s.contains("fp8") || s.contains("float8") {
-        (QuantScheme::Fp8Block, 8.16)
-    } else if method == "compressed-tensors" {
-        detect_compressed_tensors_wna16(qc)
-            .or_else(|| detect_compressed_tensors_fp8(qc))
-            .unwrap_or((QuantScheme::Fp16, 16.0))
-    } else if s.contains("gguf") {
-        (QuantScheme::GgufNative, avg_bpw.unwrap_or(4.5))
-    } else if s.contains("awq") {
-        (QuantScheme::Awq, 4.25)
-    } else if s.contains("gptq") {
-        if bits == Some(8) {
-            (QuantScheme::W8A16, 8.25)
-        } else {
-            (QuantScheme::Gptq, 4.25)
-        }
-    } else {
-        (QuantScheme::Fp16, 16.0)
-    }
-}
-
-fn detect_compressed_tensors_wna16(qc: &Value) -> Option<(QuantScheme, f32)> {
-    for group in qc.get("config_groups")?.as_object()?.values() {
-        let Some(w) = group.get("weights").and_then(Value::as_object) else {
-            continue;
-        };
-        if !w
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("int"))
-            || group.get("input_activations").is_some_and(|a| !a.is_null())
-        {
-            continue;
-        }
-        match w.get("num_bits").and_then(Value::as_u64) {
-            Some(4) => return Some((QuantScheme::W4A16, 4.25)),
-            Some(8) => return Some((QuantScheme::W8A16, 8.25)),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn detect_compressed_tensors_fp8(qc: &Value) -> Option<(QuantScheme, f32)> {
-    for group in qc.get("config_groups")?.as_object()?.values() {
-        let Some(w) = group.get("weights").and_then(Value::as_object) else {
-            continue;
-        };
-        if w.get("type")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.eq_ignore_ascii_case("float"))
-            && w.get("num_bits").and_then(Value::as_u64) == Some(8)
-        {
-            return Some((QuantScheme::Fp8Block, 8.16));
-        }
-    }
-    None
-}
-
-fn parse_layer_types(
-    root: &Value,
-    text: &Value,
-    num_layers: usize,
-    family: ModelFamily,
-    is_hybrid_qwen35: bool,
-) -> Result<Vec<LayerKind>> {
-    if let Some(arr) = text.get("layer_types").and_then(|v| v.as_array()) {
-        if arr.len() != num_layers {
-            bail!(
-                "layer_types length {} does not match num_hidden_layers {}",
-                arr.len(),
-                num_layers
-            );
-        }
-        let mut out = Vec::with_capacity(num_layers);
-        for item in arr {
-            let s = item.as_str().unwrap_or("full_attention");
-            let kind = match s {
-                "linear_attention" | "gdn" | "gdp" => LayerKind::LinearAttention,
-                "full_attention" | "attention" | "sliding_attention" => LayerKind::FullAttention,
-                "qsa" | "qsa_attention" | "sparse_attention" | "dsa" | "dsa_attention" => {
-                    LayerKind::QsaAttention
-                }
-                "mla" | "mla_attention" | "indexed_attention" => LayerKind::MlaAttention,
-                "moe_ffn" | "moe" => LayerKind::MoeFfn,
-                "dense_ffn" | "ffn" | "mlp" => LayerKind::DenseFfn,
-                other => bail!("unknown layer_type '{other}' in config.json"),
-            };
-            out.push(kind);
-        }
-        return Ok(out);
-    }
-
-    if family == ModelFamily::Mistral5
-        && let Some(pat) = text
-            .get("hybrid_layer_pattern")
-            .or_else(|| root.get("hybrid_layer_pattern"))
-            .and_then(Value::as_str)
-        && !pat.is_empty()
-    {
-        return crate::mistral5_config::parse_hybrid_layer_pattern(pat, num_layers);
-    }
-
-    let interval = get_usize(text, "full_attention_interval", 4).max(1);
-    Ok((0..num_layers)
-        .map(|i| match (family, (i + 1).is_multiple_of(interval)) {
-            (ModelFamily::Qwen35Dense, false) if is_hybrid_qwen35 => LayerKind::LinearAttention,
-            (ModelFamily::Qwen4Moe | ModelFamily::Mistral5, true) => LayerKind::QsaAttention,
-            (ModelFamily::Qwen4Moe | ModelFamily::Mistral5, false) => LayerKind::LinearAttention,
-            (ModelFamily::DeepseekV41 | ModelFamily::GlmLoop, _) => LayerKind::MlaAttention,
-            _ => LayerKind::FullAttention,
-        })
-        .collect())
-}
-
-fn get_usize(v: &Value, key: &str, default: usize) -> usize {
+pub(crate) fn get_usize(v: &Value, key: &str, default: usize) -> usize {
     v.get(key)
         .and_then(Value::as_u64)
         .map_or(default, |x| x as usize)
