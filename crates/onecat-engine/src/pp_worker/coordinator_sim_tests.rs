@@ -138,6 +138,7 @@ impl Cluster {
             maintenance: FrameMaintenance::default(),
             radix_tracker: DistributedRadixTracker::new(BLOCK_SIZE),
             bt_tx_sync: SlotBlockTableSync::default(),
+            suffix_drafter: HybridSuffixDrafter::new(false, SLOTS),
             spec_rounds: 0,
             spec_accepted_tokens: 0,
             failure: ClusterFailure::default(),
