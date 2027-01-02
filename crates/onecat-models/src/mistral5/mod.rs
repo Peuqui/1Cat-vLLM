@@ -7,6 +7,7 @@ mod buffers;
 mod decode_rows;
 mod dsa;
 mod embed;
+mod kept_rounds;
 mod layers;
 mod moe;
 mod mtp;
@@ -375,6 +376,7 @@ impl Mistral5Rank {
             h_gdn_state_slots: alloc.h_gdn_state_slots,
             d_verify_out_gdn_slots: alloc.d_verify_out_gdn_slots,
             split: SplitSavePlan::alloc(sess, alloc.max_step_tokens, alloc.max_batch, stream)?,
+            d_gdn_moves: sess.alloc_zeroed(alloc.max_batch * 3 * 4, stream)?,
             pre_kv_free_bytes: alloc.pre_kv_free_bytes,
             warmup_floor_bytes: alloc.warmup_floor_bytes,
             vision,

@@ -434,8 +434,8 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
     );
     assert_eq!(estimate_mistral5_lm_qpn_bytes(&cfg_c64, &mxfp4, GIB), 0);
 
-    // 2. 4x32GB C=64 MTP3 honestly budgets physical candidate GDP slots (spec_b * (mtp_steps + 1)),
-    //    down_rep_res and the QPN8/QPN4 LM head.
+    // 2. 4x32GB C=64 MTP3 has one GDP state a sequence and what the rounds keep, down_rep_res and the
+    //    QPN8/QPN4 LM head.
     let plan32_mtp3 = resolve_on_volta(&cfg_c64, &hw32, &mxfp4).unwrap();
     let plan32_mtp0 = resolve_on_volta(
         &EngineConfig {
@@ -447,9 +447,12 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
     )
     .unwrap();
     let gdp_slot = mistral5_gdp_slot_bytes_per_rank(&mxfp4, 4);
-    let min_base_gdp_c64_mtp3 = ((64 + 5 + 64 * 4) as u64) * gdp_slot;
+    // 32 layers, 64 sequences, 4,224 channels and 6 heads' decays and betas, 16 bytes each, twice.
+    let kept = 32 * 64 * (4_224 + 24) * 32;
+    let min_base_gdp_c64_mtp3 = (64 + 5) * gdp_slot + kept;
     assert!(plan32_mtp3.vram.gdn_state_bytes >= min_base_gdp_c64_mtp3);
-    assert!(plan32_mtp3.vram.gdn_state_bytes > plan32_mtp0.vram.gdn_state_bytes + 1_000 * MIB);
+    let more = plan32_mtp3.vram.gdn_state_bytes - plan32_mtp0.vram.gdn_state_bytes;
+    assert_eq!(more, kept);
     assert!(plan32_mtp3.vram.activation_workspace_bytes >= 131 * MIB + 297 * MIB);
     // Decode reads the weights prefill reads: no second copy of them is budgeted.
     assert!(plan32_mtp3.vram.activation_workspace_bytes < 3 * GIB);
@@ -468,16 +471,17 @@ fn budgets_realistic_4x32gb_and_4x16gb_vram_and_exact_kv_indexer_bytes() {
 
     // 4. 4x16GB: full 95B checkpoint fails cleanly (insufficient VRAM); a 256-expert text-only
     //    variant fits, clamps `spec_b` to 32 (< 24 GiB), and still budgets
-    //    down_rep_res + QPN8/QPN4 + 32*(3+1) physical candidate GDP slots.
+    //    down_rep_res + QPN8/QPN4 and what 32 sequences keep of their rounds.
     assert!(resolve_on_volta(&cfg_c64, &hw16, &mxfp4).is_err());
     let mut small16_val = official_nemochonk_params();
     small16_val["vision_encoder"] = Value::Null;
     small16_val["moe"]["num_experts"] = json!(256);
     let small16 = from_mistral_params_value(&small16_val).unwrap();
     let plan16 = resolve_on_volta(&cfg_c64, &hw16, &small16).unwrap();
-    let min_base_gdp_16 = ((64 + 5 + 32 * 4) as u64) * gdp_slot;
+    let min_base_gdp_16 = (64 + 5) * gdp_slot + kept / 2;
     assert!(plan16.vram.gdn_state_bytes >= min_base_gdp_16);
-    assert!(plan16.vram.gdn_state_bytes < min_base_gdp_c64_mtp3);
+    // Less than the states after every draft alone would take.
+    assert!(plan16.vram.gdn_state_bytes < (64 + 5 + 32 * 4) * gdp_slot);
     assert!(plan16.vram.activation_workspace_bytes >= 131 * MIB + 297 * MIB);
     assert!(plan16.vram.num_kv_blocks >= 16);
 

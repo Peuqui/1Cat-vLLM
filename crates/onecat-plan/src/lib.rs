@@ -12,6 +12,7 @@ mod device_probe;
 mod dspark_sidecar;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
+pub mod gdp_rounds;
 mod generic_budget;
 mod glimmer_budget;
 pub mod glm_loop_config;
