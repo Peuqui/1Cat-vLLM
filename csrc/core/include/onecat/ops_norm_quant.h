@@ -149,6 +149,27 @@ typedef struct OnecatNgramDilatedConvDesc {
 OnecatStatus onecat_ngram_embed_dilated_conv_add_fp16(
     const OnecatNgramDilatedConvDesc* desc, OnecatStream stream);
 
+// Sparse gated N-gram residual injection: for valid tokens only,
+//   h_inout += scale * max(sigmoid(dot(h_norm, k_norm) / sqrt(D) + gate_bias) - tau, 0) * v
+// where h_norm/k_norm are RMS-normalized (eps) rows weighted by norm_h_w / norm_k_w.
+typedef struct OnecatNgramSparseGateDesc {
+  void* hidden_inout;        // [num_tokens, hidden_size] FP16, updated in place
+  const void* k_proj;        // [num_tokens, hidden_size] FP16
+  const void* v_proj;        // [num_tokens, hidden_size] FP16
+  const void* norm_h_w;      // [hidden_size] FP16
+  const void* norm_k_w;      // [hidden_size] FP16
+  const uint8_t* valid_mask; // [num_tokens] uint8 (0 or 1; null => all valid)
+  int32_t num_tokens;
+  int32_t hidden_size;
+  float eps;
+  float gate_bias;
+  float tau;
+  float scale; // alpha * gamma
+} OnecatNgramSparseGateDesc;
+
+OnecatStatus onecat_ngram_sparse_gate_add_fp16(
+    const OnecatNgramSparseGateDesc* desc, OnecatStream stream);
+
 typedef struct OnecatSpecGroupedConvDesc {
   const void* x;
   const void* delta_full;
