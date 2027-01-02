@@ -154,7 +154,7 @@ pub(super) struct Chat {
 }
 
 impl Chat {
-    fn new(seed: usize, history: usize) -> Self {
+    pub(super) fn new(seed: usize, history: usize) -> Self {
         let mut history = text(seed, history);
         history.push(EOS);
         Self {
