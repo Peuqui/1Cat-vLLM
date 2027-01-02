@@ -7,7 +7,7 @@ use onecat_ops::DeviceInfo;
 use serde_json::json;
 
 use super::SM70ExecutionPlan;
-use crate::{EngineConfig, KvCodecKind, ModelConfig};
+use crate::{EngineConfig, HostMemory, KvCodecKind, ModelConfig};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -158,7 +158,10 @@ fn dsv41_reports_the_fixed_int8_kv_codec_and_rejects_other_codecs() {
 fn dsv41_drops_the_hicache_budget_and_reports_zero() {
     let plain = dsv41_plan(&dsv41_pp4_tp4_cfg()).unwrap();
     let with_hicache = dsv41_plan(&EngineConfig {
-        hicache_cpu_gb: 64.0,
+        host_memory: HostMemory {
+            hicache_cpu_gb: 64.0,
+            ..HostMemory::default()
+        },
         ..dsv41_pp4_tp4_cfg()
     })
     .unwrap();
@@ -184,7 +187,10 @@ fn dsv41_drops_the_hicache_budget_and_reports_zero() {
     let q4_hicache = resolve_on_volta(
         &EngineConfig {
             stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
-            hicache_cpu_gb: 64.0,
+            host_memory: HostMemory {
+                hicache_cpu_gb: 64.0,
+                ..HostMemory::default()
+            },
             ..EngineConfig::default()
         },
         &full_mesh_v100s(4),
@@ -428,7 +434,10 @@ fn a_host_backed_kv_pool_leaves_its_prefix_share_to_the_states() {
         resolve_on_volta(
             &EngineConfig {
                 stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
-                hicache_cpu_gb,
+                host_memory: crate::HostMemory {
+                    hicache_cpu_gb,
+                    ..Default::default()
+                },
                 ..EngineConfig::default()
             },
             &full_mesh_v100s(4),
@@ -491,7 +500,10 @@ fn replicated_kv_does_not_multiply_private_state_when_clamped() {
     let mut plan = SM70ExecutionPlan::resolve_with_dcp(
         &EngineConfig {
             stage_layout: crate::StageLayout::uniform(4, 1).unwrap(),
-            hicache_cpu_gb: 120.0,
+            host_memory: HostMemory {
+                hicache_cpu_gb: 120.0,
+                ..HostMemory::default()
+            },
             ..EngineConfig::default()
         },
         &full_mesh_v100s(4),
