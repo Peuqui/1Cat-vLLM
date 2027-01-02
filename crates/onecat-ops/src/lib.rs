@@ -17,6 +17,7 @@ pub mod mhc;
 pub mod mla;
 pub mod moe;
 pub mod norm_hc;
+pub mod rowcache;
 pub mod runtime;
 pub mod spec;
 pub mod ssm;
@@ -29,6 +30,7 @@ pub use host::{HostMutPtr, HostPtr, MmapReadOnly};
 pub use linear::Nvfp4CacheMode;
 pub use mem::{DeviceMutPtr, DevicePtr, PinnedBuf};
 pub use norm_hc::HcPeerPool;
+pub use rowcache::HostRowCache;
 pub use view::DeviceView;
 
 pub use runtime::{

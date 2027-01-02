@@ -728,3 +728,28 @@ fn embed_on_host_is_off_by_default_and_set_by_the_flag() {
     assert!(!parse(&[]));
     assert!(parse(&["--embed-on-host"]));
 }
+
+#[test]
+fn ple_rowcache_mb_defaults_to_zero_and_parses_across_plan_bench_serve() {
+    for command in ["plan", "bench", "serve"] {
+        let parse = |extra: &[&str]| {
+            let args = ["onecat", command, "--model", "/models/qwen"]
+                .into_iter()
+                .chain(extra.iter().copied());
+            match Cli::try_parse_from(args).unwrap().command {
+                Commands::Plan {
+                    ple_rowcache_mb, ..
+                }
+                | Commands::Bench {
+                    ple_rowcache_mb, ..
+                }
+                | Commands::Serve {
+                    ple_rowcache_mb, ..
+                } => ple_rowcache_mb,
+                other => panic!("unexpected command for `{command}`: {other:?}"),
+            }
+        };
+        assert_eq!(parse(&[]), 0, "{command}");
+        assert_eq!(parse(&["--ple-rowcache-mb", "512"]), 512, "{command}");
+    }
+}
