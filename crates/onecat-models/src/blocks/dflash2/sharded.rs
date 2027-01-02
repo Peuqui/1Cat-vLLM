@@ -22,10 +22,10 @@ use crate::{MTP_DRAFT_GRAPH_BASE, MTP_VERIFY_GRAPH_BASE, spec_graph_key};
 use onecat_weights::LinearWeight;
 
 use super::ctx_kv::dflash2_allow_qpn8_ctx_gemm;
-use super::weights::linear_forward_m8_or_fast;
+use super::linear::linear_forward_m8_or_fast;
 use super::{
-    DFlash2CtxScratchRef, DFlash2DraftHeadMode, DFlash2RoundLayout, DFlash2Shared, PackedM8Weight,
-    SharedDFlash2Engine, StepRope,
+    DFlash2CtxScratchRef, DFlash2RoundLayout, DFlash2Shared, PackedM8Weight, SharedDFlash2Engine,
+    StepRope,
 };
 
 /// Looks up DFlash2 draft query token embeddings, transparently handling both TP vocab-sharded
@@ -249,7 +249,7 @@ impl SharedDFlash2Engine {
         max_blocks_per_seq: i32,
         stream: OnecatStream,
     ) -> Result<()> {
-        let mask_hidden_ptr = self.forward_draft_backbone_with_embed(
+        let pass = self.draft_backbone_pass(
             sess,
             comm,
             embed_tokens,
@@ -263,60 +263,8 @@ impl SharedDFlash2Engine {
             max_blocks_per_seq,
             stream,
         )?;
-        let sh = &self.shared;
-        let (k1, num_draft_rows) = (active_k + 1, (eff_b * active_k) as i32);
-        let (ws_ptr, ws_bytes) = (DeviceMutPtr::from_buf(d_workspace), d_workspace.len());
-        let out_draft_ptr = DeviceMutPtr::from_buf(&self.d_draft_out_ids);
-        if let Some(ref selector) = self.candidate_selector
-            && lm_head.vocab_owned()
-        {
-            return selector.select_greedy(
-                sess,
-                comm,
-                lm_head,
-                mask_hidden_ptr,
-                self.df_slot_ptr(0),
-                k1 as i32,
-                eff_b,
-                active_k,
-                out_draft_ptr,
-                self.tree.as_ref(),
-                ws_ptr,
-                ws_bytes,
-                stream,
-            );
-        }
-        match sh.host.draft_head_mode {
-            DFlash2DraftHeadMode::QpnOrCertify => {
-                lm_head.run_qpn_draft_argmax(
-                    sess,
-                    comm,
-                    mask_hidden_ptr,
-                    num_draft_rows,
-                    out_draft_ptr,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )?;
-            }
-            DFlash2DraftHeadMode::HotNvfp4OrFp16 => {
-                lm_head.run_hot_nvfp4_draft_and_local_argmax(
-                    sess,
-                    mask_hidden_ptr,
-                    num_draft_rows,
-                    ws_ptr,
-                    ws_bytes,
-                    stream,
-                )?;
-                lm_head.finish_hot_nvfp4_draft_argmax(
-                    comm,
-                    num_draft_rows,
-                    out_draft_ptr,
-                    stream,
-                )?;
-            }
-        }
-        Ok(())
+        let mask_rows = self.draft_mask_rows(&pass)?;
+        self.draft_head(&pass, lm_head, mask_rows)
     }
 
     /// Prepares the 5-slot DFlash2 draft metadata slab when `d_block_table` already holds all
