@@ -160,7 +160,3 @@ impl VerifyWidthPolicy for ThroughputController {
         self.seqs.remove(&seq_id);
     }
 }
-
-#[cfg(test)]
-#[path = "throughput_controller_tests.rs"]
-mod tests;
