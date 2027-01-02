@@ -152,6 +152,16 @@ typedef struct OnecatGemmFp8Desc {
   int32_t block_k;           // e.g. 128 or 32
   OnecatQuantLayout layout;  // FP8_BLOCK32, FP8_MX32 (block_n 1, block_k 32) or
                              // FP8_QPN8
+  bool row_invariant;        // A row has the same bytes at 1 to 8 rows, so that
+                             // a decode step and the rows of a verify step
+                             // agree. Needs FP8_QPN8, 1 <= m <= 8, n a multiple
+                             // of 32, k of 64, block_n of 32, block_k 16, 32,
+                             // 64 or 128, no bias, input and weight_codes on 16
+                             // bytes, and Volta or Turing; any other call fails
+                             // (m = 0 excepted). In
+                             // onecat_gemm_fp8_grouped2_sm70, n is that of one
+                             // group, and its own limits hold too. Without the
+                             // field the route may depend on m.
 } OnecatGemmFp8Desc;
 
 OnecatStatus onecat_gemm_fp8(OnecatSession sess, const OnecatGemmFp8Desc* desc,
@@ -648,6 +658,12 @@ typedef struct OnecatDenseLinearExDesc {
   bool fuse_silu_mul;
   bool has_zero_point;
   bool zeros_are_fp16;
+  bool row_invariant;          // As in OnecatGemmFp8Desc, for one FP8 weight into
+                               // one output without an FP16 tail; n is the
+                               // output's. With fuse_silu_mul, k must be a
+                               // multiple of 128, that n of block_n, and there
+                               // is no DirectPush.
+                               // onecat_dense_linear_ex_rmsnorm refuses it.
 } OnecatDenseLinearExDesc;
 
 OnecatStatus onecat_dense_linear_ex(OnecatSession sess,

@@ -292,7 +292,7 @@ fn check_relations(root: &Value, text: &Value) -> Result<()> {
                 )?;
             }
         } else if let Some(freq) = stated(Some(text), "index_topk_freq")
-            && freq.as_u64().is_none_or(|f| f > 1)
+            && freq.as_u64() != Some(1)
         {
             refuse("index_topk_freq", &freq.to_string(), "1 (every layer full)")?;
         }

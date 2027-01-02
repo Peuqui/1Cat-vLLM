@@ -29,14 +29,11 @@ mod detect;
 mod entry;
 mod pack;
 
-use detect::{
-    build_hf_spec, dispatch_specialized_family, is_reusable, validate_shard_embed_support,
-};
+use detect::{build_hf_spec, dispatch_specialized_family, is_reusable, validate_pack_options};
 pub(crate) use entry::entry_weight_bytes;
 use entry::{base_cache_tag, config_dir, entry_key_options, entry_options, pack_safetensors_entry};
 use pack::{create_hf_writer, emit_hf_replicated_phase, emit_hf_sharded_phase, pack_hf_rank};
 
-/// Extended options for pure-Rust HuggingFace Safetensors -> `.1cw` packing across all families.
 #[derive(Debug, Clone)]
 pub struct HfPackOptions {
     pub tp_size: usize,
@@ -46,12 +43,11 @@ pub struct HfPackOptions {
     pub dflash2_dir: Option<PathBuf>,
     pub dspark_dir: Option<PathBuf>,
     pub embed_from: Option<PathBuf>,
-    /// llama.cpp `mmproj-*.gguf` vision projector packed with a GGUF backbone.
     pub mmproj: Option<PathBuf>,
     pub prepack_qpn2: bool,
     pub dedup_replicated: bool,
-    /// Shard `embed_tokens.weight` as `[V/tp, H]` across TP ranks (Mistral 5 / Qwen4-MoE, TP>1).
     pub shard_embed_tokens: bool,
+    pub quant_int8_qpn8: bool,
 }
 
 impl Default for HfPackOptions {
@@ -68,6 +64,7 @@ impl Default for HfPackOptions {
             prepack_qpn2: false,
             dedup_replicated: true,
             shard_embed_tokens: false,
+            quant_int8_qpn8: false,
         }
     }
 }
@@ -160,7 +157,7 @@ pub fn resolve_or_prepare_pack_dir_with_options(
         key_model = fs::canonicalize(model_path).unwrap_or_else(|_| model_path.to_path_buf());
     }
     let cfg_dir = config_dir(model_path);
-    validate_shard_embed_support(cfg_dir, fmt, opts)?;
+    validate_pack_options(cfg_dir, fmt, opts)?;
     let opts = &*entry_options(fmt, cfg_dir, opts)?;
     let base_tag = base_cache_tag(fmt, cfg_dir)?;
     let key = PackCacheKey {
@@ -264,7 +261,7 @@ pub fn pack_hf_safetensors_with_options(
         bail!("--mmproj only applies to GGUF models; Safetensors carry their own visual.* tensors");
     }
     let cfg_dir = config_dir(model_path);
-    validate_shard_embed_support(cfg_dir, SourceFormat::Safetensors, opts)?;
+    validate_pack_options(cfg_dir, SourceFormat::Safetensors, opts)?;
 
     // Route specialized MoE / MLA families (Qwen4-MoE, DeepSeek-V4.1, DSpark5) first.
     if let Some(routed) = dispatch_specialized_family(cfg_dir, out_dir, opts)? {

@@ -335,6 +335,17 @@ fn project_qkvg(
     stream: OnecatStream,
 ) -> Result<()> {
     let a = DevicePtr::from_buf(&sc.d_hidden);
+    let outs = [
+        (DeviceMutPtr::from_buf(&sc.d_q), q_dim),
+        (DeviceMutPtr::from_buf(&sc.d_gate), q_dim),
+        (DeviceMutPtr::from_buf(&sc.d_k), kv_dim),
+        (DeviceMutPtr::from_buf(&sc.d_v), kv_dim),
+    ];
+    if l.qkvg_proj
+        .forward_int8_qpn8_multi(a, &outs, num_tokens, stream)?
+    {
+        return Ok(());
+    }
     let a_k16 = if hidden_k16_valid {
         DevicePtr::from_buf(&sc.d_hidden_k16)
     } else {
@@ -342,12 +353,6 @@ fn project_qkvg(
     };
     if num_tokens <= 512 {
         let ws = [&l.qkvg_proj];
-        let outs = [
-            (DeviceMutPtr::from_buf(&sc.d_q), q_dim),
-            (DeviceMutPtr::from_buf(&sc.d_gate), q_dim),
-            (DeviceMutPtr::from_buf(&sc.d_k), kv_dim),
-            (DeviceMutPtr::from_buf(&sc.d_v), kv_dim),
-        ];
         let (ran, _) = try_forward_dense_linear_ex(
             sess,
             &DenseLinearExCall {

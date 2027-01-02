@@ -48,6 +48,7 @@ pub(crate) struct OnecwPackProbe {
     pub(crate) mtp_kv_layers: usize,
     pub(crate) has_raw_nvfp4_moe: bool,
     pub(crate) has_fp8_block_moe: bool,
+    pub(crate) has_int8_qpn8: bool,
     /// True when `lm_head.weight` / `output.weight` is dense FP16/BF16 (eligible for QPN8/QPN4).
     pub(crate) has_fp16_lm_head: bool,
     /// True when `dflash2.fc.weight` is dense FP16/BF16 (eligible for FP16->INT8 M8 packing).
@@ -154,6 +155,7 @@ fn evaluate(manifest: &PackManifest) -> OnecwPackProbe {
     let mut mtp_layer_mask: u16 = 0;
     let mut has_raw_nvfp4_moe = false;
     let mut has_fp8_block_moe = false;
+    let mut has_int8_qpn8 = false;
     let mut has_fp16_lm_head = false;
     let mut has_fp16_dflash2 = false;
     let is_dense_f16 = |dtype: &str| {
@@ -266,6 +268,12 @@ fn evaluate(manifest: &PackManifest) -> OnecwPackProbe {
         {
             has_fp8_block_moe = true;
         }
+        if t.dtype.eq_ignore_ascii_case("int8")
+            && (t.layout.eq_ignore_ascii_case("int8_qpn8")
+                || t.layout.eq_ignore_ascii_case("fp8_qpn8"))
+        {
+            has_int8_qpn8 = true;
+        }
     }
     let has_dflash2 = has_df_meta && has_df_fc;
     // Elements the pack does not carry are zero; fewer than six name no geometry.
@@ -321,6 +329,7 @@ fn evaluate(manifest: &PackManifest) -> OnecwPackProbe {
         mtp_kv_layers,
         has_raw_nvfp4_moe,
         has_fp8_block_moe,
+        has_int8_qpn8,
         has_fp16_lm_head,
         has_fp16_dflash2,
         df_kv_geom,
@@ -342,6 +351,15 @@ pub(crate) fn probe_onecw_drafters(pack_dir: &Path) -> Option<DrafterPresence> {
     probe_onecw_pack(pack_dir).map(|p| p.drafters)
 }
 
+pub(crate) fn pack_has_int8_qpn8(config: &EngineConfig, model_cfg: &ModelConfig) -> bool {
+    let dir = if config.pack_dir.as_os_str().is_empty() {
+        &model_cfg.sources.pack_dir
+    } else {
+        &config.pack_dir
+    };
+    probe_onecw_pack(dir).is_some_and(|p| p.has_int8_qpn8)
+}
+
 /// Canonical DFlash2 presence check shared by `ModelConfig::load`, `onecat plan`, `bench`,
 /// `serve`, and `OnecatEngine::start`. Prefers the actual `rank0.1cw` tensor manifest when
 /// present so legacy packs lacking `pack_meta.json` (or carrying partial/stale metadata) always
@@ -356,46 +374,5 @@ pub fn pack_has_dflash2(pack_dir: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{DrafterPresence, OnecwPackProbe};
-    use crate::EngineConfig;
-
-    #[test]
-    fn pp_stage_probe_matches_tp_and_avoids_dspark_double_count() {
-        let cfg_pp4 = EngineConfig {
-            stage_layout: crate::StageLayout::uniform(4, 4).unwrap(),
-            ..EngineConfig::default()
-        };
-        let mut p = OnecwPackProbe {
-            arena_bytes: 16 * 1024 * 1024 * 1024,
-            tp_size: 4,
-            pp_size: 4,
-            pp_stage: 3,
-            ..OnecwPackProbe::default()
-        };
-        assert!(p.matches_pp_stage(&cfg_pp4));
-        assert!(p.needs_pp_external_mtp(&cfg_pp4, 5));
-
-        // Non-final PP stages do not load the external sidecar drafter.
-        for stage in 0..3 {
-            p.pp_stage = stage;
-            assert!(p.matches_pp_stage(&cfg_pp4));
-            assert!(!p.needs_pp_external_mtp(&cfg_pp4, 5));
-        }
-        p.pp_stage = 3;
-
-        // Embedded DSpark in rank0.1cw must NOT double-count external mtp_weight_bytes!
-        p.drafters = DrafterPresence {
-            has_dspark: true,
-            ..DrafterPresence::default()
-        };
-        assert!(!p.needs_pp_external_mtp(&cfg_pp4, 5));
-
-        // Mismatched TP or PP stage must fall back cleanly to formula weights.
-        p.tp_size = 2;
-        assert!(!p.matches_pp_stage(&cfg_pp4));
-        p.tp_size = 4;
-        p.pp_stage = 4;
-        assert!(!p.matches_pp_stage(&cfg_pp4));
-    }
-}
+#[path = "accel_spec_probe_tests.rs"]
+mod tests;
