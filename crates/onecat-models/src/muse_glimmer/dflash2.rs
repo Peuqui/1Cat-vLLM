@@ -194,6 +194,9 @@ impl MuseGlimmerRank {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("MuseGlimmer DFlash-2 state not initialized"))?;
         df.prepare_verify_capture_with_k(bucket_size, k, &self.step_io.d_block_table, stream)?;
+        if let Some(ref mut eg) = self.engram_graft {
+            eg.clear_staging(bucket_size * (k + 1), stream)?;
+        }
         if let Some(ref mut swa) = self.swa_ring {
             swa.stage_graph_capture_tokens(
                 bucket_size,
@@ -258,6 +261,7 @@ impl MuseGlimmerRank {
             None,
             None,
             Some(&self.lora),
+            self.engram_graft.as_ref(),
         )?;
         if self.lm_head.can_capture_argmax(comm) {
             self.run_verify_greedy_argmax(
@@ -360,6 +364,40 @@ impl MuseGlimmerRank {
         let rows_of = |&slot: &i32| std::iter::repeat_n(slot, layout.k1);
         let slots: Vec<i32> = round.lora_adapter_ids.iter().flat_map(rows_of).collect();
         self.lora.prepare_rows(&slots, stream)?;
+
+        if self.engram_graft.as_ref().is_some_and(|e| e.is_active()) {
+            let df = self
+                .dflash2
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("MuseGlimmer DFlash-2 state not initialized"))?;
+            df.finish_pending_draft_d2h(sess)?;
+            let drafts = df.collect_draft_tokens(layout.actual_b, layout.active_k);
+            let mut ver_ids = vec![0i32; layout.actual_b * layout.k1];
+            for b in 0..layout.actual_b {
+                if let Some(&anchor) = round.last_accepted_tokens.get(b)
+                    && let Some(slot) = ver_ids.get_mut(b * layout.k1)
+                {
+                    *slot = anchor;
+                }
+                for j in 0..layout.active_k {
+                    if let Some(&tok) = drafts.get(b * layout.active_k + j)
+                        && let Some(slot) = ver_ids.get_mut(b * layout.k1 + 1 + j)
+                    {
+                        *slot = tok;
+                    }
+                }
+            }
+            if let Some(ref mut eg) = self.engram_graft {
+                eg.stage_verify_and_upload(
+                    &round.state_slots,
+                    &ver_ids,
+                    layout.actual_b,
+                    layout.eff_b,
+                    layout.k1,
+                    stream,
+                )?;
+            }
+        }
         let verify_lm_in_graph = layout.use_graph && self.lm_head.can_capture_argmax(comm);
         if layout.use_graph && !slots.is_empty() {
             // The recorded passes know no adapter.
@@ -395,6 +433,7 @@ impl MuseGlimmerRank {
                 None,
                 None,
                 Some(&self.lora),
+                self.engram_graft.as_ref(),
             )?;
         }
 
@@ -526,6 +565,9 @@ impl MuseGlimmerRank {
         }
         if let Some(ref mut swa) = self.swa_ring {
             swa.commit_mtp_sync(&sync.accept_indices);
+        }
+        if let Some(ref mut eg) = self.engram_graft {
+            eg.commit_verify_sync(&sync.accept_indices);
         }
         let has_rope_delta = self.has_rope_pos_delta;
         let df = self

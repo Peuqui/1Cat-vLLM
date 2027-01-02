@@ -14,6 +14,7 @@ mod draft_ring;
 #[cfg(test)]
 mod draft_row_fp16_tests;
 mod drafter_scratch;
+pub mod engram_graft;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
 pub mod gdp_rounds;
@@ -118,6 +119,7 @@ pub use deepseek_layout::{
 };
 pub use draft_ring::DraftRingLayout;
 pub use drafter_scratch::{DrafterScratch, DrafterScratchBytes, DrafterStepScratch};
+pub use engram_graft::EngramGraftConfig;
 pub use glm_budget::{
     GLM_KV_SCALE_GROUP, INDEXER_SCORES_BUDGET_BYTES, INDEXER_SPLIT_MIN_CONTEXT_TOKENS,
     INDEXER_SPLIT_MIN_ROWS, check_kv_scale_width, glm_indexer_owned, glm_kv_page_bytes,
