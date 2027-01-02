@@ -94,6 +94,7 @@ fn round_input(anchor: Anchor, slots: Vec<i32>, blocks: &[i32], hidden: usize) -
         rope_pos_deltas: vec![hidden_rows],
         draft_sampling: Vec::new(),
         plain: false,
+        lora_adapter_ids: Vec::new(),
     }
 }
 

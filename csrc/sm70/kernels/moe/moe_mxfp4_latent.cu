@@ -15,6 +15,7 @@
 #include "moe_fused_common.cuh"
 #include "moe_latent_router.cuh"
 #include "moe_mxfp4_pf_bm128.cuh"
+#include "comm/nvlink_comm_common.cuh"
 
 #include <atomic>
 #include <type_traits>
@@ -28,6 +29,17 @@ using onecat::sm70::align_up_size;
 using onecat::sm70::ceil_div;
 using onecat::sm70::check_kernel_launch;
 using onecat::sm70::fp8_e4m3_to_half2_pow7_dup;
+using onecat::sm70::moe_detail::kChoiceExperts;
+using onecat::sm70::moe_detail::kChoiceRows;
+using onecat::sm70::moe_detail::kChoiceSlots;
+using onecat::sm70::moe_detail::kPieceRows;
+using onecat::sm70::moe_detail::kPieceSlots;
+using onecat::sm70::moe_detail::kPieceThreads;
+using onecat::sm70::moe_detail::kPieceWords;
+using onecat::sm70::moe_detail::latent_cut_pieces;
+using onecat::sm70::moe_detail::latent_route_row;
+using onecat::sm70::moe_detail::LatentRoute;
+using onecat::sm70::moe_detail::LatentTickets;
 using onecat::sm70::moe_detail::launch_moe_count_experts;
 using onecat::sm70::moe_detail::launch_moe_qpn_route_small_or_mid;
 using onecat::sm70::moe_detail::launch_moe_scatter_slots;
@@ -397,6 +409,228 @@ void moe_latent_qpn_decode_gemm_kernel(
 }
 
 // ============================================================================
+// 2b. The router and both matrices of a decode round's experts in one launch (H
+//     and I multiples of 128):
+//    - The first blocks pick the experts of a row each. Blocks start in the
+//      order of their index, so these run when the others wait for them.
+//    - An item is a piece (up to 8 rows of an expert) by 64 columns, first all
+//      of W1, then all of W2. The blocks of a grid that fits on the SMs at once
+//      take item after item from a counter, so an SM that is done with its
+//      experts' W1 goes on with W2 at once instead of waiting for the slowest
+//      one.
+//    - W2 of a piece starts when `first_done` says that all blocks with its W1
+//      are through. A block takes its next item while it works on the present
+//      one, so all of W1 is in the hands of running blocks before any W2 is,
+//      and no block ever waits for one that has no place on an SM yet.
+//    - Weights are read evict-first: a round reads them once, and they must not
+//      push the machine code of its other kernels out of the L2.
+//    - The arithmetic is that of moe_latent_qpn_decode_gemm_kernel, bit for
+//      bit.
+// ============================================================================
+
+constexpr int kPieceBlocksPerSm = 6;
+
+template <bool IsNvfp4>
+__global__
+__launch_bounds__(kPieceThreads, kPieceBlocksPerSm) void moe_latent_decode_pieces_kernel(
+    const uint8_t* __restrict__ w1_codes, const uint8_t* __restrict__ w1_scales,
+    const float* __restrict__ w1_gscales, const uint8_t* __restrict__ w2_codes,
+    const uint8_t* __restrict__ w2_scales, const float* __restrict__ w2_gscales,
+    const half* hidden, half* inter, float* __restrict__ out,
+    const LatentRoute route, int H, int I, float clamp_limit) {
+  // The router's keys, then its rows and pieces of an expert, then sums.
+  __shared__ __align__(16) uint64_t s_room[512];
+  __shared__ int s_few[16];
+  __shared__ int s_item, s_pieces;
+  auto& cs = *reinterpret_cast<float(*)[2][2][128]>(s_room);
+  LatentTickets* const tickets = route.tickets;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int t_loc = warp >> 1;  // which 32 of the item's 64 columns
+  const int ks = warp & 1;      // which half of the inputs
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int across1 = I >> 6, across2 = H >> 6;
+
+  const int routes = static_cast<int>(blockIdx.x);
+  if (routes < route.rows) {
+    latent_route_row(route, routes, s_room, s_few, tid);
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+      s_item = atomicAdd(&tickets->routed, 1u) + 1u ==
+               static_cast<uint32_t>(route.rows);
+      __threadfence();  // the last one reads what the others chose
+    }
+    __syncthreads();
+    const bool last = s_item != 0;
+    __syncthreads();
+    if (last) {
+      int* const s_rows = reinterpret_cast<int*>(s_room);
+      latent_cut_pieces(route, s_rows, s_rows + 512, s_few, tid);
+    }
+  }
+
+  // A launch draws a ticket for every item and one more for every block. The
+  // last one closes the counter for the next launch.
+  const auto draw = [&](int items) {
+    const int mine = atomicAdd(&tickets->next, 1) - 1;
+    if (mine == items + static_cast<int>(gridDim.x) - 1) {
+      atomicExch(&tickets->next, 0);
+    }
+    return mine;
+  };
+  if (tid == 0) {
+    uint64_t open = 0u;
+    do {
+      open = *reinterpret_cast<const volatile uint64_t*>(&tickets->next);
+    } while (static_cast<uint32_t>(open) == 0u);
+    __threadfence();  // the pieces were written before the counter was opened
+    s_pieces = static_cast<int>(open >> 32);
+    s_item = draw(s_pieces * (across1 + across2));
+  }
+  __syncthreads();
+  const int num_pieces = s_pieces;
+  const int items1 = num_pieces * across1,
+            items = items1 + num_pieces * across2;
+  int next = 0;
+  int item = s_item;
+#pragma unroll 1
+  while (item < items) {
+    if (tid == 0) next = draw(items);
+    const bool first = item < items1;
+    const int at = first ? item : item - items1;
+    const int across = first ? across1 : across2;
+    const int piece = at / across;
+    const int tile = ((at - piece * across) << 1) + t_loc;
+    const int N = first ? I : H, K = first ? H : I;
+    // Written in this launch, so not by way of the read-only cache.
+    const int word = lane < kPieceSlots + kPieceRows
+                         ? route.pieces[piece * kPieceWords + lane]
+                         : 0;
+    const int e = __shfl_sync(0xFFFFFFFFu, word, 0);
+    const int rows = __shfl_sync(0xFFFFFFFFu, word, 1);
+    const int slot =
+        __shfl_sync(0xFFFFFFFFu, word, kPieceSlots + (r < rows ? r : 0));
+
+    const int iters = K >> 6;  // of 32 inputs each
+    const size_t group =
+        (static_cast<size_t>(e) * (N >> 5) + tile) * (K >> 5) + ks * iters;
+    const uint2* cb =
+        reinterpret_cast<const uint2*>(first ? w1_codes : w2_codes) +
+        group * 64u + lane;
+    // NVFP4 has a scale for 16 inputs, MXFP4 one for 32.
+    constexpr int kScales = IsNvfp4 ? 64 : 32;
+    const uint8_t* sb =
+        (first ? w1_scales : w2_scales) + group * kScales + lane;
+    uint2 q0 = __ldcs(cb), q1 = __ldcs(cb + 32), p0 = __ldcs(cb + 64),
+          p1 = __ldcs(cb + 96);
+    uint8_t s0 = __ldcs(sb), s1 = 0, t0 = __ldcs(sb + kScales), t1 = 0;
+    if constexpr (IsNvfp4) {
+      s1 = __ldcs(sb + 32);
+      t1 = __ldcs(sb + 96);
+    }
+    const float ep_sc =
+        ep_scale_for_expert<IsNvfp4>(first ? w1_gscales : w2_gscales, e);
+    if (!first) {
+      if (tid == 0) {
+        while (*const_cast<volatile int32_t*>(route.first_done + piece) <
+               across1) {
+        }
+      }
+      __threadfence();
+      __syncthreads();
+    }
+
+    const half* act =
+        first
+            ? hidden + static_cast<size_t>(fast_div_topk(slot, route.top_k)) * K
+            : inter + static_cast<size_t>(slot) * K;
+    const uint4* xr = reinterpret_cast<const uint4*>(act) + ks * iters * 4;
+    float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    // 32 inputs with two groups of weights, whose registers then take the ones
+    // after the next.
+    const auto step = [&](uint2& qa, uint2& qb, uint8_t& sa, uint8_t& sc,
+                          bool more) {
+      const uint4 a0 = xr[0], a1 = xr[1];
+      const half2 h0 =
+          IsNvfp4 ? fp8_e4m3_to_half2_pow7_dup(sa) : qpn_e8m0_to_half2(sa);
+      mma_k8_qpn(c, qa.x, h0, a0);
+      const uint4 a2 = xr[2];
+      mma_k8_qpn(c, qa.y, h0, a1);
+      if (more) {
+        qa = __ldcs(cb + 128);
+        sa = __ldcs(sb + 2 * kScales);
+      }
+      const uint4 a3 = xr[3];
+      const half2 h1 = IsNvfp4 ? fp8_e4m3_to_half2_pow7_dup(sc) : h0;
+      mma_k8_qpn(c, qb.x, h1, a2);
+      mma_k8_qpn(c, qb.y, h1, a3);
+      if (more) {
+        qb = __ldcs(cb + 160);
+        if constexpr (IsNvfp4) sc = __ldcs(sb + 160);
+        cb += 64;
+        sb += kScales;
+      }
+      xr += 4;
+    };
+#pragma unroll 1
+    for (int it = 0; it < iters - 2; it += 2) {
+      step(q0, q1, s0, s1, true);
+      step(p0, p1, t0, t1, true);
+    }
+    step(q0, q1, s0, s1, false);
+    step(p0, p1, t0, t1, false);
+
+    // Four rows at a time: each half's sums to shared memory, then their sum
+    // out.
+    const int col0 = ((lane >> 2) & 3) * 8 + (lane & 2);
+    const int l0 = lane & 1, l2 = l0 + 2, swz = l0 << 2,
+              mine = (lane & 16) >> 2;
+    float* w = cs[t_loc][ks];
+#pragma unroll 1
+    for (int off = 0; off < rows; off += 4) {
+      __syncthreads();
+      const int now = min(4, rows - off);
+      if (mine == off) {
+        if (l0 < now) {
+          *reinterpret_cast<float2*>(w + l0 * 32 + (col0 ^ swz)) =
+              make_float2(c[0], c[1]);
+          *reinterpret_cast<float2*>(w + l0 * 32 + ((col0 + 4) ^ swz)) =
+              make_float2(c[4], c[5]);
+        }
+        if (l2 < now) {
+          *reinterpret_cast<float2*>(w + l2 * 32 + (col0 ^ swz)) =
+              make_float2(c[2], c[3]);
+          *reinterpret_cast<float2*>(w + l2 * 32 + ((col0 + 4) ^ swz)) =
+              make_float2(c[6], c[7]);
+        }
+      }
+      __syncthreads();
+#pragma unroll 1
+      for (int l = ks; l < now; l += 2) {
+        const int i = l * 32 + (lane ^ ((l & 1) << 2));
+        const float val = (cs[t_loc][0][i] + cs[t_loc][1][i]) * ep_sc;
+        const size_t to = static_cast<size_t>(__shfl_sync(
+                              0xFFFFFFFFu, word, kPieceSlots + off + l)) *
+                              N +
+                          static_cast<size_t>(tile) * 32u + lane;
+        if (first) {
+          inter[to] = __float2half_rn(apply_clamped_relu2(val, clamp_limit));
+        } else {
+          out[to] = val;
+        }
+      }
+    }
+    if (tid == 0) s_item = next;
+    if (first) __threadfence();
+    __syncthreads();
+    if (first && tid == 0) atomicAdd(route.first_done + piece, 1);
+    item = s_item;
+  }
+}
+
+// ============================================================================
 // 3. Deterministic Weighted Route-Sum (Zero Atomics, FP16 or FP32 Output)
 // ============================================================================
 
@@ -532,6 +766,19 @@ __global__ __launch_bounds__(64, 8) void moe_latent_route_sum_prefill_kernel(
 // 4. Exact Workspace Sizing & Chunked Host Dispatcher
 // ============================================================================
 
+// Workspace of the work in pieces: the pieces and `first_done`.
+inline size_t latent_pieces_bytes(int S) {
+  return align_up_size(static_cast<size_t>(S) * kPieceWords * sizeof(int32_t),
+                       256u) +
+         align_up_size(static_cast<size_t>(S) * sizeof(int32_t), 256u);
+}
+
+// Whether the router's experts can run in pieces.
+inline bool latent_takes_pieces(int M, int S, int E, int top_k, int H, int I) {
+  return M <= kChoiceRows && S <= kChoiceSlots && E <= kChoiceExperts &&
+         top_k <= 16 && ((H | I) & 127) == 0;
+}
+
 inline size_t latent_chunk_workspace_bytes(int M, int E, int top_k, int H,
                                            int I) {
   const size_t S = static_cast<size_t>(M) * static_cast<size_t>(top_k);
@@ -553,8 +800,13 @@ inline size_t latent_chunk_workspace_bytes(int M, int E, int top_k, int H,
             ? (2u * align_up_size(static_cast<size_t>(E) * sizeof(int32_t),
                                   256u))
             : 0u;
-    return inter_bytes + down_bytes + perm_bytes + gids_bytes + goff_bytes +
-           wide_bytes;
+    const size_t groups_bytes =
+        perm_bytes + gids_bytes + goff_bytes + wide_bytes;
+    const size_t plan_bytes =
+        latent_takes_pieces(M, static_cast<int>(S), E, top_k, H, I)
+            ? std::max(groups_bytes, latent_pieces_bytes(static_cast<int>(S)))
+            : groups_bytes;
+    return inter_bytes + down_bytes + plan_bytes;
   }
 
   const size_t counts_bytes =
@@ -566,6 +818,24 @@ inline size_t latent_chunk_workspace_bytes(int M, int E, int top_k, int H,
       2u * align_up_size(max_tiles * sizeof(int32_t), 256u) + 256u;
   return inter_bytes + down_bytes + counts_bytes + cursors_bytes + gids_bytes +
          goff_bytes + perm_bytes + inv_perm_bytes + mtile_bytes;
+}
+
+// Whether a call with the router in it goes in one: in pieces, or with the
+// router's own launch, which takes 64 rows.
+inline bool latent_router_fits(const OnecatMoeMxfp4LatentDesc& d) {
+  const int M = d.num_tokens, H = d.hidden_size, I = d.intermediate_size;
+  const size_t S = static_cast<size_t>(M) * d.top_k;
+  if (M <= kDecodeMaxTokens) {
+    return S <= 640u && latent_chunk_workspace_bytes(M, d.num_experts, d.top_k,
+                                                     H, I) <= d.workspace_bytes;
+  }
+  const size_t need = align_up_size(S * I * sizeof(half), 256u) +
+                      align_up_size(S * H * sizeof(float), 256u) +
+                      latent_pieces_bytes(static_cast<int>(S));
+  return d.scale_mode != 2 && d.router_tickets != nullptr &&
+         latent_takes_pieces(M, static_cast<int>(S), d.num_experts, d.top_k, H,
+                             I) &&
+         need <= d.workspace_bytes;
 }
 
 inline bool latent_chunk_grid_ok(int M, int E, int top_k) {
@@ -827,15 +1097,106 @@ OnecatStatus moe_latent_run_chunk(
   return check_kernel_launch("moe_latent_route_sum_prefill_kernel");
 }
 
+// A decode round with its router: the experts of every row, both matrices, and
+// unless the caller adds up the slots itself, their sum for every token. The
+// workspace holds what latent_chunk_workspace_bytes says.
+template <bool IsNvfp4, bool OutFp32>
+OnecatStatus moe_latent_launch_pieces(const OnecatMoeMxfp4LatentDesc& d,
+                                      int most_blocks, cudaStream_t cu_stream) {
+  const int M = d.num_tokens, E = d.num_experts, top_k = d.top_k, S = M * top_k;
+  const int H = d.hidden_size, I = d.intermediate_size;
+
+  auto* ws = static_cast<uint8_t*>(d.workspace);
+  auto* inter = reinterpret_cast<half*>(ws);
+  ws += align_up_size(static_cast<size_t>(S) * I * sizeof(half), 256u);
+  auto* slot_out = reinterpret_cast<float*>(ws);
+  ws += align_up_size(static_cast<size_t>(S) * H * sizeof(float), 256u);
+  if (d.defer_route_sum) slot_out = static_cast<float*>(d.output);
+  LatentRoute route{};
+  route.logits = d.router_logits_fp32;
+  route.biases = d.router_biases;
+  route.ids = d.out_expert_ids;
+  route.weights = d.out_expert_weights;
+  route.pieces = reinterpret_cast<int32_t*>(ws);
+  ws += align_up_size(static_cast<size_t>(S) * kPieceWords * sizeof(int32_t),
+                      256u);
+  route.first_done = reinterpret_cast<int32_t*>(ws);
+  route.tickets = static_cast<LatentTickets*>(d.router_tickets);
+  route.rows = M;
+  route.experts = E;
+  route.top_k = top_k;
+  route.scale = d.routed_scale;
+
+  const int most_pieces = std::min(S, E + S / kPieceRows);
+  const int blocks =
+      std::max(M, std::min(most_blocks, most_pieces * ((I + H) >> 6)));
+  moe_latent_decode_pieces_kernel<IsNvfp4>
+      <<<static_cast<unsigned>(blocks), kPieceThreads, 0, cu_stream>>>(
+          static_cast<const uint8_t*>(d.w1_qcodes),
+          static_cast<const uint8_t*>(d.w1_qscales), d.w1_gscales,
+          static_cast<const uint8_t*>(d.w2_qcodes),
+          static_cast<const uint8_t*>(d.w2_qscales), d.w2_gscales,
+          static_cast<const half*>(d.hidden_states), inter, slot_out, route, H,
+          I, d.clamp_limit);
+  const OnecatStatus st = check_kernel_launch("moe_latent_decode_pieces_kernel");
+  if (st != ONECAT_OK || d.defer_route_sum) return st;
+
+  const dim3 grid_sum(static_cast<unsigned>(H >> 5), static_cast<unsigned>(M));
+  moe_latent_route_sum_decode_kernel<OutFp32><<<grid_sum, 32, 0, cu_stream>>>(
+      slot_out, d.out_expert_ids, d.out_expert_weights, d.output, M, E, top_k,
+      H);
+  return check_kernel_launch("moe_latent_route_sum_decode_kernel");
+}
+
+// The blocks that route a launch's rows wait until the last of them is through,
+// so all of them have to run at once. A stream with a share of the SMs takes
+// its rows in as many launches as that needs.
+template <bool IsNvfp4, bool OutFp32>
+OnecatStatus moe_latent_run_pieces(const OnecatMoeMxfp4LatentDesc& d,
+                                   OnecatStream stream) {
+  int device = 0;
+  int32_t sms = 0;
+  (void)cudaGetDevice(&device);
+  OnecatStatus st =
+      onecat::comm::query_onecat_stream_sm_count(device, stream, &sms);
+  if (st != ONECAT_OK) return st;
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  const int most_blocks = std::max<int>(1, sms) * kPieceBlocksPerSm;
+  const size_t out_row = (d.defer_route_sum ? d.top_k * sizeof(float)
+                          : OutFp32         ? sizeof(float)
+                                            : sizeof(half)) *
+                         d.hidden_size;
+  for (int row = 0; row < d.num_tokens; row += most_blocks) {
+    OnecatMoeMxfp4LatentDesc part = d;
+    const size_t slot = static_cast<size_t>(row) * d.top_k;
+    part.num_tokens = std::min(most_blocks, d.num_tokens - row);
+    part.hidden_states = static_cast<const half*>(d.hidden_states) +
+                         static_cast<size_t>(row) * d.hidden_size;
+    part.router_logits_fp32 += static_cast<size_t>(row) * d.num_experts;
+    part.out_expert_ids += slot;
+    part.out_expert_weights += slot;
+    part.output = static_cast<uint8_t*>(d.output) + row * out_row;
+    st = moe_latent_launch_pieces<IsNvfp4, OutFp32>(part, most_blocks, cu_stream);
+    if (st != ONECAT_OK) return st;
+  }
+  return ONECAT_OK;
+}
+
 template <bool IsNvfp4, bool OutFp32>
 OnecatStatus moe_latent_forward_dispatch(const OnecatMoeMxfp4LatentDesc* desc,
-                                         cudaStream_t cu_stream) {
+                                         OnecatStream stream) {
   const int M = desc->num_tokens;
   const int E = desc->num_experts;
   const int top_k = desc->top_k;
   const int H = desc->hidden_size;
   const int I = desc->intermediate_size;
   const size_t ws_bytes = desc->workspace_bytes;
+
+  if (desc->router_logits_fp32 != nullptr && desc->router_tickets != nullptr &&
+      latent_takes_pieces(M, M * top_k, E, top_k, H, I)) {
+    return moe_latent_run_pieces<IsNvfp4, OutFp32>(*desc, stream);
+  }
+  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
   // Binary search largest chunk cm in [1..M] fitting workspace & CUDA grid.
   const size_t min_need = latent_chunk_workspace_bytes(1, E, top_k, H, I);
@@ -976,12 +1337,12 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
         "onecat_moe_mxfp4_qpn_latent_forward: null pointer");
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (desc->defer_route_sum &&
+  const bool routes = desc->router_logits_fp32 != nullptr;
+  if (desc->defer_route_sum && !(routes && latent_router_fits(*desc)) &&
       (desc->num_tokens > kDecodeMaxTokens ||
-       latent_chunk_workspace_bytes(desc->num_tokens, desc->num_experts,
-                                    desc->top_k, desc->hidden_size,
-                                    desc->intermediate_size) >
-           desc->workspace_bytes ||
+       latent_chunk_workspace_bytes(
+           desc->num_tokens, desc->num_experts, desc->top_k, desc->hidden_size,
+           desc->intermediate_size) > desc->workspace_bytes ||
        !latent_chunk_grid_ok(desc->num_tokens, desc->num_experts,
                              desc->top_k))) {
     onecat::detail::set_last_error(
@@ -989,18 +1350,22 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
         "single-chunk decode (num_tokens <= 64)");
     return ONECAT_ERR_INVALID_ARG;
   }
-  if (desc->router_logits_fp32 != nullptr &&
+  if (routes &&
       (desc->out_expert_ids == nullptr || desc->out_expert_weights == nullptr ||
-       desc->num_tokens > 64 || desc->num_tokens * desc->top_k > 640 ||
-       desc->num_experts > 512 || desc->top_k > 16 ||
-       latent_chunk_workspace_bytes(desc->num_tokens, desc->num_experts,
-                                    desc->top_k, desc->hidden_size,
-                                    desc->intermediate_size) >
-           desc->workspace_bytes ||
+       desc->num_experts > kChoiceExperts || desc->top_k > 16 ||
+       !latent_router_fits(*desc) ||
        !latent_chunk_grid_ok(desc->num_tokens, desc->num_experts,
                              desc->top_k))) {
     onecat::detail::set_last_error(
         "onecat_moe_mxfp4_qpn_latent_forward: invalid fused router args");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (reinterpret_cast<uintptr_t>(desc->router_tickets) %
+          alignof(LatentTickets) !=
+      0u) {
+    onecat::detail::set_last_error(
+        "onecat_moe_mxfp4_qpn_latent_forward: router_tickets needs 128-byte "
+        "alignment");
     return ONECAT_ERR_INVALID_ARG;
   }
   if (desc->scale_mode == 0 &&
@@ -1015,7 +1380,6 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
     return onecat::detail::check_cuda(
         dg.err, "onecat_moe_mxfp4_qpn_latent_forward");
   }
-  const cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
 
   if (desc->scale_mode == 2) {
     if (desc->trellis_codebooks == nullptr || desc->trellis_rate_id < 0 ||
@@ -1025,17 +1389,18 @@ extern "C" OnecatStatus onecat_moe_mxfp4_qpn_latent_forward(
           "onecat_moe_mxfp4_qpn_latent_forward: invalid trellis desc");
       return ONECAT_ERR_INVALID_ARG;
     }
-    return onecat_trellis_latent_forward_impl(desc, cu_stream);
+    return onecat_trellis_latent_forward_impl(
+        desc, onecat::detail::unwrap_stream(stream));
   }
 
   if (desc->scale_mode == 0) {
     if (desc->out_fp32) {
-      return moe_latent_forward_dispatch<false, true>(desc, cu_stream);
+      return moe_latent_forward_dispatch<false, true>(desc, stream);
     }
-    return moe_latent_forward_dispatch<false, false>(desc, cu_stream);
+    return moe_latent_forward_dispatch<false, false>(desc, stream);
   }
   if (desc->out_fp32) {
-    return moe_latent_forward_dispatch<true, true>(desc, cu_stream);
+    return moe_latent_forward_dispatch<true, true>(desc, stream);
   }
-  return moe_latent_forward_dispatch<true, false>(desc, cu_stream);
+  return moe_latent_forward_dispatch<true, false>(desc, stream);
 }

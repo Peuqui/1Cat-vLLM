@@ -67,6 +67,8 @@ pub struct ModelCapabilities {
     /// `mlp_down_row_scale_floor` of its `DFlash2HostConfig`). The drafter carries the `down_proj`
     /// output in FP16 as `actual / scale`; a floor of 1 is the plain value.
     pub dflash2_mlp_down_row_scale_floor: f32,
+    /// Whether requests with an adapter draft too: the rounds of the family check drafts through it.
+    pub drafts_with_adapters: bool,
 }
 
 impl ModelFamily {
@@ -91,6 +93,7 @@ impl ModelFamily {
                 l2_state_on_request: false,
                 supports_host_embedding: false,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                drafts_with_adapters: false,
             },
             Self::Gemma4 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -109,6 +112,7 @@ impl ModelFamily {
                 l2_state_on_request: false,
                 supports_host_embedding: false,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                drafts_with_adapters: false,
             },
             Self::Qwen4Moe => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -127,6 +131,7 @@ impl ModelFamily {
                 l2_state_on_request: false,
                 supports_host_embedding: false,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                drafts_with_adapters: false,
             },
             Self::DeepseekV41 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -146,6 +151,7 @@ impl ModelFamily {
                 l2_state_on_request: false,
                 supports_host_embedding: true,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                drafts_with_adapters: false,
             },
             Self::GlmLoop => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -165,6 +171,7 @@ impl ModelFamily {
                 // Its loader does not take host-resident tensors.
                 supports_host_embedding: false,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                drafts_with_adapters: false,
             },
             Self::Inkling2 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -183,6 +190,7 @@ impl ModelFamily {
                 l2_state_on_request: false,
                 supports_host_embedding: false,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                drafts_with_adapters: false,
             },
             Self::Mistral5 => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -201,6 +209,7 @@ impl ModelFamily {
                 l2_state_on_request: false,
                 supports_host_embedding: false,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                drafts_with_adapters: false,
             },
             Self::MuseGlimmer => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -221,6 +230,7 @@ impl ModelFamily {
                 l2_state_on_request: false,
                 supports_host_embedding: false,
                 dflash2_mlp_down_row_scale_floor: 1.0,
+                drafts_with_adapters: true,
             },
             Self::Glm5Next => ModelCapabilities {
                 supports_dynamic_k: true,
@@ -247,6 +257,7 @@ impl ModelFamily {
                 // scale of 1 (and 2.3e5 with a window cut) while FP16 ends at 65504. 16 leaves that
                 // headroom.
                 dflash2_mlp_down_row_scale_floor: 16.0,
+                drafts_with_adapters: false,
             },
         }
     }
