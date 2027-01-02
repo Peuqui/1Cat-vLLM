@@ -12,6 +12,61 @@ use super::{
 };
 
 impl HybridPrefixCache {
+    /// What is known of every checkpoint on the GPU.
+    pub fn entries(&self) -> impl Iterator<Item = &super::HybridPrefixEntry> {
+        self.entries.values()
+    }
+
+    /// The checkpoints of turns on a prompt whose block `i` has the key `keys[i]`, as `(tokens, key)`.
+    pub fn turns_on<'a>(
+        &'a self,
+        keys: &'a [u64],
+        block_size: usize,
+    ) -> impl Iterator<Item = (usize, u64)> + 'a {
+        let turns = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.tier != CheckpointTier::Periodic);
+        turns
+            .map(|(&key, e)| (e.token_count, key))
+            .filter(move |&(tokens, key)| lies_on(keys, block_size, tokens, key))
+    }
+
+    /// Outdates the checkpoint of a turn that its conversation has left behind, as
+    /// [`Self::mark_parent_extended`] does for the one that a turn goes on from. The `twin` of one may
+    /// have the rank of a periodic checkpoint. Returns its own twin, or `None` if it isn't here or has
+    /// to stay: other prompts may go on from it, or one is reading it.
+    pub fn outdate_turn(&mut self, block_hash: u64, twin: bool) -> Option<Option<u64>> {
+        if self.checkpoint_level == HybridCheckpointLevel::Chunked {
+            return None;
+        }
+        let clock = self.aging_clock;
+        let e = self.entries.get_mut(&block_hash)?;
+        if twin && e.tier == CheckpointTier::Periodic {
+            e.tier = CheckpointTier::Endpoint;
+        }
+        (e.tier == CheckpointTier::Superseded || e.outdate(clock)).then_some(e.twin)
+    }
+
+    /// Notes that the checkpoint `end` belongs to the turn that begins at the checkpoint `start`, so
+    /// that it is outdated with it. A start that several conversations share says nothing about one.
+    pub fn pair_turn_start(&mut self, start: u64, end: u64) {
+        if let Some(e) = self.entries.get_mut(&start)
+            && start != end
+            && !e.is_fork
+            && e.twin.is_none()
+        {
+            e.twin = Some(end);
+        }
+    }
+
+    /// Gives a checkpoint that came back from the host tier the twin it had.
+    pub fn restore_twin(&mut self, block_hash: u64, twin: Option<u64>) {
+        if let Some(e) = self.entries.get_mut(&block_hash) {
+            e.twin = e.twin.or(twin);
+        }
+    }
+
     /// Evicts `victim` and notes it, so that the caller releases or moves its KV blocks and state.
     pub(super) fn detach(&mut self, victim: u64) -> Option<HybridStateKind> {
         self.evictions = self.evictions.saturating_add(1);
@@ -24,6 +79,8 @@ impl HybridPrefixCache {
             is_fork: removed.is_fork,
             turn_end: removed.turn_end,
             outdated: removed.tier == CheckpointTier::Superseded,
+            twin: removed.twin,
+            periodic: removed.tier == CheckpointTier::Periodic,
         });
         Some(removed.state)
     }
@@ -95,6 +152,14 @@ impl HybridPrefixCache {
                 && e.cost_priority < cost
         })
     }
+}
+
+/// Whether the checkpoint `key` of `tokens` tokens lies on the prompt with the block keys `keys`.
+pub(crate) fn lies_on(keys: &[u64], block_size: usize, tokens: usize, key: u64) -> bool {
+    tokens
+        .checked_div(block_size)
+        .and_then(|blocks| keys.get(blocks.checked_sub(1)?))
+        == Some(&key)
 }
 
 #[cfg(test)]
