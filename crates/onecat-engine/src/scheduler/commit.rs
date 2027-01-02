@@ -243,6 +243,7 @@ impl ContinuousScheduler {
                 .collect();
             (samp, sds)
         };
+        let lora_adapter_ids = self.round_adapter_ids(rows);
         Some(ScheduledMtpRound {
             round: MtpRoundInput {
                 num_seqs: num_seqs as i32,
@@ -260,6 +261,7 @@ impl ContinuousScheduler {
                 rope_pos_deltas,
                 draft_sampling: Vec::new(),
                 plain,
+                lora_adapter_ids,
             },
             seq_ids,
             old_gdn_slots,
@@ -276,6 +278,16 @@ impl ContinuousScheduler {
             state_l2_demote_ops,
             state_l2_promote_ops,
         })
+    }
+
+    /// The adapter slots of a round's sequences, empty if none has an adapter.
+    pub(super) fn round_adapter_ids(&self, rows: &[usize]) -> Vec<i32> {
+        let adapter = |&row: &usize| self.running[row].req.lora_adapter.as_ref();
+        let slot = |row: &usize| adapter(row).map_or(-1, |a| a.slot_id());
+        if rows.iter().all(|row| adapter(row).is_none()) {
+            return Vec::new();
+        }
+        rows.iter().map(slot).collect()
     }
 
     /// Cleanly rolls back a prefill step that cooperatively aborted mid-layer because every
