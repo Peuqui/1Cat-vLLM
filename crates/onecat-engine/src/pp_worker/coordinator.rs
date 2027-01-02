@@ -580,23 +580,21 @@ impl PpCoordinator {
         }
     }
 
-    /// Stores the block a prefill drafted for `slot` as its next round's drafts, refined when the
-    /// hybrid suffix index hits.
     pub(super) fn stage_initial_draft(
         &mut self,
         slot: i32,
         last_pos: i32,
         token: i32,
-        block: &[i32],
+        raw: &[i32],
     ) {
-        let mut drafts = block.to_vec();
+        let mut d = raw.to_vec();
         if last_pos >= 0 {
             self.suffix_drafter
                 .append_at(slot, (last_pos as usize) + 1, &[token]);
         }
-        let origin = self.suffix_drafter.refine_draft(slot, &mut drafts);
+        let origin = self.suffix_drafter.refine_draft_slice(slot, &mut d);
         let st = &mut self.spec_slots[slot as usize];
-        st.pending_drafts = Some((last_pos + 1, token, drafts));
+        st.pending_drafts = Some((last_pos + 1, token, d));
         st.pending_draft_origin = origin;
     }
 
