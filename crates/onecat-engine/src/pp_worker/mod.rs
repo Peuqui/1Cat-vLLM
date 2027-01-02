@@ -10,7 +10,6 @@ mod adaptive_verify;
 mod block_table_sync;
 mod cluster_boot;
 mod coordinator;
-mod dspark;
 mod frame_maintenance;
 mod handshake;
 #[cfg(test)]
@@ -29,6 +28,8 @@ mod prefill_pipe;
 mod radix_sync;
 mod rank_graphs;
 pub(crate) mod round_prices;
+#[cfg(test)]
+mod spec_profile_tests;
 mod stage_cmd_bus;
 mod stage_dispatch;
 mod stage_lockstep;
@@ -43,7 +44,9 @@ mod stage_worker;
 mod stage_worker_init;
 #[cfg(test)]
 mod stage_worker_tests;
+mod step_multi;
 pub(crate) mod suffix_draft;
+mod verify_policy;
 mod wire;
 mod wire_codec;
 mod wire_ext;
@@ -159,7 +162,7 @@ pub fn run_pp_worker_with_scheduler_config(
     // their links to this one and wait for it. The check runs on the open connection: a stage that
     // stops here closes it, and the master refuses every stage instead of waiting for this one.
     // The device session, the free memory of the card and the family checks only come after the ids.
-    let dspark_dir = validate_stage_packs(&config, config.stage_devices().len())?;
+    let draft_dir = validate_stage_packs(&config, config.stage_devices().len())?;
 
     let (recv_gate_listener, gate_port) = if !model_cfg.family.uses_looped_pp() {
         let is_ipv6 = master.local_addr().is_ok_and(|a| a.is_ipv6());
@@ -181,7 +184,7 @@ pub fn run_pp_worker_with_scheduler_config(
     };
 
     let mut pool = LocalPpStagePool::start(
-        &config, &model_cfg, &plan, dspark_dir, &link_uids, gate_init, t_boot,
+        &config, &model_cfg, &plan, draft_dir, &link_uids, gate_init, t_boot,
     )?;
     write_frame(&mut master, TAG_STAGE_READY, &pool.report.encode())?;
 

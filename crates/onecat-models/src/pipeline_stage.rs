@@ -12,8 +12,9 @@ use onecat_ops::{Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, Event, OnecatStrea
 use onecat_plan::{ModelConfig, ModelFamily, SM70ExecutionPlan};
 use onecat_weights::WeightArena;
 
-use crate::deepseek_v41::{DraftTicket, PdStageKvView};
-use crate::{DeepseekV41Rank, GraphCaptureDims, ModelRunner, StepInput};
+use crate::DraftTicket;
+use crate::deepseek_v41::PdStageKvView;
+use crate::{DeepseekV41Rank, GraphCaptureDims, ModelRunner, SpecProfile, StepInput};
 
 /// Depth of the double-buffered receive and send rings between the stages.
 pub const PP_RING_SLOTS: usize = 2;
@@ -129,8 +130,8 @@ pub trait PipelineStage: ModelRunner {
 pub trait StageSpeculator {
     /// Whether a draft model is loaded on this stage.
     fn has_draft(&self) -> bool;
-    /// Maximum verify query length per sequence (target token plus drafted tokens).
-    fn verify_k(&self) -> usize;
+    /// Verify query length, draft block, concurrency limit and width rule the PP machine runs with.
+    fn spec_profile(&self) -> &SpecProfile;
     /// Largest sequence batch the verify graphs and draft buffers support.
     fn verify_max_batch(&self) -> usize;
     /// Whether the stage keeps per-slot rollback state that verify must snapshot and commit.

@@ -363,10 +363,10 @@ pub(super) fn pp_coordinator_loop(
             std::mem::take(&mut scheduled.state_l2_promote_ops),
         );
 
-        // Always allow DSpark5 at step granularity; `PpCoordinator::execute_step_multi` isolates
+        // Always allow speculation at step granularity; `PpCoordinator::execute_step_multi` isolates
         // individual masked (active or deferred) / logprobs sequences per-seq without stalling
         // other seqs. Keep `step_offset == 0` because per-seq seeds already encode sequence step.
-        let allow_dspark = true;
+        let allow_spec = true;
         let step_offset = 0u64;
         let step_tokens = scheduled.input.num_tokens.max(0) as usize;
         if pp_coord.hybrid_suffix_enabled() {
@@ -453,12 +453,12 @@ pub(super) fn pp_coordinator_loop(
                 mtp_accepted_tokens,
                 &spec_telemetry,
             );
-            pp_coord.execute_step_multi(wire, allow_dspark, &has_mask_provider, &req_base_seeds)
+            pp_coord.execute_step_multi(wire, allow_spec, &has_mask_provider, &req_base_seeds)
         };
         let PpStepResult {
             accepted_per_seq,
             logprobs,
-            is_dspark_round,
+            is_spec_round,
             verify_len_per_seq,
         } = match step_res {
             Ok(res) => res,
@@ -474,7 +474,7 @@ pub(super) fn pp_coordinator_loop(
         };
         let step_s = t_step.elapsed().as_secs_f64();
 
-        let has_multi_token = is_dspark_round || accepted_per_seq.iter().any(|v| v.len() > 1);
+        let has_multi_token = is_spec_round || accepted_per_seq.iter().any(|v| v.len() > 1);
         let commit_stats = if scheduled.input.is_pure_decode && has_multi_token {
             let cs = scheduler.commit_pp_spec_step(
                 &scheduled,
@@ -483,7 +483,7 @@ pub(super) fn pp_coordinator_loop(
                 &verify_len_per_seq,
                 &tokenizer,
             );
-            if is_dspark_round {
+            if is_spec_round {
                 if pp_coord.interactive_pp && pp_coord.spec_dynamic {
                     pp_coord
                         .prices

@@ -24,7 +24,7 @@ fn rank_init(rank: usize, buckets: &[usize], shapes: &[(usize, usize)]) -> Stage
         captured_buckets: buckets.to_vec(),
         captured_verify_buckets: buckets.to_vec(),
         captured_verify_shapes: shapes.to_vec(),
-        has_dspark: false,
+        has_draft: false,
         has_vision_tower: false,
         usable_kv_blocks: 0,
         usable_gdn_slots: 0,
