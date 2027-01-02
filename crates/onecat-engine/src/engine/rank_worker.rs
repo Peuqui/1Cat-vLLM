@@ -49,6 +49,7 @@ pub(super) fn rank_worker_main(
     mtp_graph_abort: Arc<AtomicBool>,
     lockstep_failed_gen: Arc<AtomicU64>,
     shared_host_kv: Arc<SharedHostKvRegistry>,
+    host_shared: Arc<onecat_weights::SharedHostTensors>,
     init_tx: std_mpsc::Sender<Result<RankInitReport>>,
     cmd_rx: std_mpsc::Receiver<WorkerCmd>,
     done_tx: std_mpsc::Sender<Result<WorkerResult>>,
@@ -68,6 +69,7 @@ pub(super) fn rank_worker_main(
         mtp_graph_abort,
         lockstep_failed_gen,
         shared_host_kv,
+        host_shared,
     };
 
     let (mut active, report) = match rank_worker_init(&ctx) {

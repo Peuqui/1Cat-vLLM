@@ -15,7 +15,7 @@ use onecat_ops::{
     stream_sync,
 };
 use onecat_plan::{EngineConfig, ModelConfig, SM70ExecutionPlan};
-use onecat_weights::{LoadTimings, WeightArena};
+use onecat_weights::{LoadTimings, SharedHostTensors, WeightArena};
 use tracing::{error, info};
 
 use super::adaptive_verify::resolve_step_graph_and_xfer;
@@ -156,6 +156,7 @@ struct StageRankSpawn {
     graph_abort: Arc<AtomicBool>,
     recv_ok: Arc<AtomicBool>,
     lockstep_failed_gen: Arc<AtomicU64>,
+    host_shared: Arc<SharedHostTensors>,
     init_tx: std_mpsc::Sender<Result<StageRankInit>>,
     cmd_bus: Arc<StageCmdBus>,
     done_tx: std_mpsc::Sender<RankDone>,
@@ -322,6 +323,9 @@ impl LocalPpStagePool {
         let graph_abort = Arc::new(AtomicBool::new(false));
         let recv_ok = Arc::new(AtomicBool::new(true));
         let lockstep_failed_gen = Arc::new(AtomicU64::new(0));
+        // The stage's ranks are threads of this process: a host tensor they all hold alike is pinned
+        // once.
+        let host_shared = Arc::new(SharedHostTensors::default());
         let (init_tx, init_rx) = std_mpsc::channel::<Result<StageRankInit>>();
         let cmd_bus = Arc::new(StageCmdBus::new(world_size));
         let (all_done_tx, done_rx) = std_mpsc::channel::<RankDone>();
@@ -353,6 +357,7 @@ impl LocalPpStagePool {
                 graph_abort: Arc::clone(&graph_abort),
                 recv_ok: Arc::clone(&recv_ok),
                 lockstep_failed_gen: Arc::clone(&lockstep_failed_gen),
+                host_shared: Arc::clone(&host_shared),
                 init_tx: init_tx.clone(),
                 cmd_bus: Arc::clone(&cmd_bus),
                 done_tx: all_done_tx.clone(),
@@ -599,6 +604,7 @@ fn stage_rank_worker_main(mut sp: StageRankSpawn) {
         &sp.plan,
         &sp.tp_barrier,
         &sp.graph_abort,
+        &sp.host_shared,
     );
     // A failed init is reported before the link communicator is dropped: destroying it blocks
     // until the peer stage destroys its end too.

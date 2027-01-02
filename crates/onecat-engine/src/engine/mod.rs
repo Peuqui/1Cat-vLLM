@@ -20,6 +20,7 @@ mod rank_worker;
 mod rank_worker_init;
 pub(crate) mod sampler;
 mod submit;
+mod text_codec;
 pub use lora::LoraAdapter;
 mod single_node;
 mod single_node_control;
@@ -40,6 +41,7 @@ use onecat_plan::{
     BackendCapabilities, EngineConfig, ModelConfig, PdRole, SM70ExecutionPlan,
     SchedulerPolicyConfig, SpecAccelPolicy, ensure_backend_serves_stage,
 };
+use onecat_weights::SharedHostTensors;
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
 
@@ -228,6 +230,7 @@ impl OnecatEngine {
         let mtp_graph_abort = Arc::new(AtomicBool::new(false));
         let lockstep_failed_gen = Arc::new(AtomicU64::new(0));
         let shared_host_kv = SharedHostKvRegistry::new();
+        let host_shared = Arc::new(SharedHostTensors::default());
         let (init_tx, init_rx) = std_mpsc::channel::<Result<RankInitReport>>();
         let mut starting = StartingRanks {
             pp_stage: config.pp_stage(),
@@ -260,6 +263,7 @@ impl OnecatEngine {
             let mtp_abort_clone = Arc::clone(&mtp_graph_abort);
             let lockstep_failed_gen_clone = Arc::clone(&lockstep_failed_gen);
             let shared_host_kv_clone = Arc::clone(&shared_host_kv);
+            let host_shared_clone = Arc::clone(&host_shared);
             let init_tx_clone = init_tx.clone();
 
             let handle = thread::Builder::new()
@@ -283,6 +287,7 @@ impl OnecatEngine {
                         mtp_abort_clone,
                         lockstep_failed_gen_clone,
                         shared_host_kv_clone,
+                        host_shared_clone,
                         init_tx_clone,
                         cmd_rx,
                         done_tx,
@@ -520,58 +525,6 @@ impl OnecatEngine {
             worker_txs: std::mem::take(&mut starting.txs),
             has_vision_tower,
         })
-    }
-
-    pub fn encode_raw(&self, text: &str) -> Result<Vec<i32>> {
-        let ids = self.prompt_tokens.encode_prompt(&self.tokenizer, text)?;
-        Ok(ids.into_iter().map(|id| id as i32).collect())
-    }
-
-    pub fn encode_ordinary(&self, text: &str) -> Result<Vec<i32>> {
-        let ids = self.tokenizer.encode_ordinary(text)?;
-        Ok(ids.into_iter().map(|id| id as i32).collect())
-    }
-
-    pub fn eos_token_ids(&self) -> &[i32] {
-        &self.eos_token_ids
-    }
-
-    pub fn vocab_pieces(&self) -> Vec<String> {
-        (0..self.model_cfg.vocab_size)
-            .map(|id| {
-                self.tokenizer
-                    .decode(&[id as u32], false)
-                    .unwrap_or_default()
-            })
-            .collect()
-    }
-
-    pub fn encode(&self, text: &str) -> Result<Vec<i32>> {
-        let formatted = self.model_cfg.family.format_prompt(text);
-        self.encode_raw(formatted.as_ref())
-    }
-
-    fn decode_inner(&self, token_ids: &[i32], skip_special: bool) -> Result<String> {
-        let ids: Vec<u32> = token_ids
-            .iter()
-            .filter_map(|&t| u32::try_from(t).ok())
-            .collect();
-        self.tokenizer.decode(&ids, skip_special)
-    }
-
-    pub fn decode(&self, token_ids: &[i32]) -> Result<String> {
-        self.decode_inner(token_ids, true)
-    }
-
-    pub fn decode_raw(&self, token_ids: &[i32]) -> Result<String> {
-        self.decode_inner(token_ids, false)
-    }
-
-    pub fn decode_token_with_raw_bytes(&self, token_id: i32) -> (String, Option<Vec<u8>>) {
-        if token_id < 0 {
-            return (String::new(), None);
-        }
-        crate::scheduler::decode_token_with_raw_bytes(&self.tokenizer, token_id as u32)
     }
 
     pub fn stats(&self) -> EngineStats {
