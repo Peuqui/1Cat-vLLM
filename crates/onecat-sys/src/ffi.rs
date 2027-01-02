@@ -1668,6 +1668,42 @@ impl Default for OnecatNgramDilatedConvDesc {
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct OnecatNgramSparseGateDesc {
+    pub hidden_inout: *mut c_void,
+    pub k_proj: *const c_void,
+    pub v_proj: *const c_void,
+    pub norm_h_w: *const c_void,
+    pub norm_k_w: *const c_void,
+    pub valid_mask: *const u8,
+    pub num_tokens: i32,
+    pub hidden_size: i32,
+    pub eps: f32,
+    pub gate_bias: f32,
+    pub tau: f32,
+    pub scale: f32,
+}
+
+impl Default for OnecatNgramSparseGateDesc {
+    fn default() -> Self {
+        Self {
+            hidden_inout: std::ptr::null_mut(),
+            k_proj: std::ptr::null(),
+            v_proj: std::ptr::null(),
+            norm_h_w: std::ptr::null(),
+            norm_k_w: std::ptr::null(),
+            valid_mask: std::ptr::null(),
+            num_tokens: 0,
+            hidden_size: 0,
+            eps: 0.0,
+            gate_bias: 0.0,
+            tau: 0.0,
+            scale: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct OnecatSpecGroupedConvDesc {
     pub x: *const c_void,
     pub delta_full: *const c_void,
@@ -7844,6 +7880,10 @@ crate::onecat_ffi_dispatch! {
     ) -> OnecatStatus;
     pub fn onecat_ngram_embed_gate_norm_fp16(
         desc: *const OnecatNgramGateDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_ngram_sparse_gate_add_fp16(
+        desc: *const OnecatNgramSparseGateDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
     pub fn onecat_hc_combine_rms_norm_inj_fp16(

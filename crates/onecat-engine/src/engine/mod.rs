@@ -428,7 +428,7 @@ impl OnecatEngine {
             dcp_size: plan.dcp_size,
             eos_token_ids: eos_token_ids.clone(),
             prefill_lane: plan.prefill_lane.enabled.then(|| plan.prefill_lane.clone()),
-            scheduler_policy: plan.scheduler,
+            scheduler_policy: plan.scheduler.clone(),
         };
         let split_saves = reports
             .iter()

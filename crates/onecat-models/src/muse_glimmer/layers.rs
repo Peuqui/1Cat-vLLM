@@ -57,6 +57,7 @@ pub(super) fn forward_backbone(
     vision: Option<&mut super::vision::MuseGlimmerVisionState>,
     two_part: Option<&StagedParts>,
     lora: Option<&LoraPool>,
+    engram_graft: Option<&super::engram_graft::MuseGlimmerEngramGraft>,
 ) -> Result<bool> {
     if num_tokens <= 0 || num_seqs <= 0 {
         return Ok(true);
@@ -69,7 +70,7 @@ pub(super) fn forward_backbone(
     let ws_ptr = DeviceMutPtr::from_buf(&sc.d_workspace);
     let ws_bytes = sc.d_workspace.len();
     // Decided once a pass: both kinds of sandwich norm cannot share one residual.
-    let split_rows = splits_rows(
+    let mut split_rows = splits_rows(
         sh.tp_size,
         comm.is_some_and(Comm::has_nvlink_p2p),
         num_tokens as usize,
@@ -80,6 +81,9 @@ pub(super) fn forward_backbone(
             .map(DeviceBuffer::len)
             .fold(sc.d_residual.len(), usize::min),
     );
+    if engram_graft.is_some_and(|e| e.is_active()) {
+        split_rows = false;
+    }
     let dp = if sh.use_direct_push && sh.tp_size > 1 && !split_rows {
         comm.and_then(DirectPushMailbox::query)
     } else {
@@ -302,6 +306,24 @@ pub(super) fn forward_backbone(
             split_rows,
             stream,
         )?;
+        if i == 0
+            && i + 1 < num_layers
+            && let Some(eg) = engram_graft
+            && eg.is_active()
+        {
+            eg.apply_layer1_graft(sess, &sc.d_residual, num_tokens, stream)?;
+            rms_norm_inplace_or_copy(
+                DevicePtr::from_buf(&sc.d_residual),
+                sh.layers[1].input_layernorm.as_ptr(),
+                DeviceMutPtr::from_buf(&sc.d_hidden),
+                num_tokens,
+                h,
+                pre_eps,
+                true,
+                stream,
+            )?;
+            hidden_k16_valid = false;
+        }
 
         // 2g. Tap post-layer residual stream for DFlash-2 when layer `i` is in `target_layer_ids`.
         if let (Some(df_sh), Some(taps)) = (df_shared, df_aux_taps) {

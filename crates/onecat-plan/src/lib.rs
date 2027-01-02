@@ -15,6 +15,7 @@ mod draft_ring;
 mod draft_row_fp16_tests;
 mod draft_staging;
 mod drafter_scratch;
+pub mod engram_graft;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fixtures;
 pub mod gdp_rounds;
@@ -121,6 +122,7 @@ pub use deepseek_layout::{
 pub use draft_ring::DraftRingLayout;
 pub use draft_staging::{STAGING_BLOCKS_PER_SLOT, draft_staging_slots};
 pub use drafter_scratch::{DrafterScratch, DrafterScratchBytes, DrafterStepScratch};
+pub use engram_graft::EngramGraftConfig;
 pub use generic_budget::MAX_PREFIX_POOL_SLOTS;
 pub use glm_budget::{
     GLM_KV_SCALE_GROUP, INDEXER_SCORES_BUDGET_BYTES, INDEXER_SPLIT_MIN_CONTEXT_TOKENS,
