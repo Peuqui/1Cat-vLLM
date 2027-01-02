@@ -23,7 +23,7 @@ use super::cluster_failure::ClusterFailure;
 use super::frame_maintenance::FrameMaintenance;
 use super::ib_gate::{PpGateInit, encode_gate_addr};
 use super::pd_ctrl::PdClusterTransport;
-use super::radix_sync::{DistributedRadixTracker, largest_micro_batch};
+use super::radix_sync::DistributedRadixTracker;
 use super::stage_worker::LocalPpStagePool;
 use super::suffix_draft::{HybridSuffixDrafter, HybridSuffixStats};
 use super::verify_policy::{SpecRuntime, cluster_spec_profile, spec_mtp_steps};
@@ -459,74 +459,6 @@ impl PpCoordinator {
                 pd_transport,
             },
         ))
-    }
-
-    /// Longest verify query per sequence of the cluster's speculator (1 without speculation).
-    pub(super) fn spec_verify_k(&self) -> usize {
-        self.spec
-            .as_ref()
-            .map_or(1, |spec| spec.profile().verify_k())
-    }
-
-    /// Largest decode batch that speculates (0 without speculation).
-    pub(super) fn spec_max_concurrency(&self) -> usize {
-        self.spec
-            .as_ref()
-            .map_or(0, |spec| spec.profile().max_concurrency())
-    }
-
-    /// Whether `verifying` sequences of a decode step can speculate: every micro-batch they are cut
-    /// into has to fit one verify graph and one draft round of the speculator. The looped drafter
-    /// declines a larger round on its own (it returns no drafts), so its steps are left as they are.
-    pub(super) fn rounds_fit(&self, verifying: usize) -> bool {
-        self.spec.as_ref().is_some_and(|spec| {
-            self.uses_looped_pp
-                || largest_micro_batch(verifying, self.pp_size) <= spec.profile().max_round_seqs()
-        })
-    }
-
-    /// Verify query length of the next speculative round over the sequences `seq_ids` (1 without
-    /// speculation).
-    pub(super) fn resolve_verify_k(&self, seq_ids: &[u64]) -> usize {
-        self.spec
-            .as_ref()
-            .map_or(1, |spec| spec.verify_k_for(seq_ids))
-    }
-
-    /// Folds a finished verify round of the sequence in `slot` into the width policy.
-    pub(super) fn observe_verify_round(
-        &mut self,
-        slot: i32,
-        accepted_tokens: usize,
-        verify_k: usize,
-    ) {
-        if let Some(spec) = &mut self.spec {
-            spec.observe(slot, accepted_tokens, verify_k);
-        }
-    }
-
-    /// Folds a finished verify micro-batch of a decode step over `total_batch` sequences into the
-    /// width policy; `rounds` are `(sequence id, accepted tokens)` per sequence of the micro-batch.
-    pub(super) fn observe_verify_micro_batch(
-        &mut self,
-        total_batch: usize,
-        verify_k: usize,
-        rounds: &[(u64, usize)],
-    ) {
-        if let Some(spec) = &mut self.spec {
-            spec.observe_micro_batch(total_batch, verify_k, rounds);
-        }
-    }
-
-    /// A state slot starts a new sequence: drops its drafts, staged blocks and acceptance history.
-    pub(super) fn reset_spec_slot(&mut self, slot: i32) {
-        self.settle_parked_round(slot, None);
-        if slot >= 0 && (slot as usize) < self.spec_slots.len() {
-            self.spec_slots[slot as usize].clear();
-        }
-        if let Some(spec) = &mut self.spec {
-            spec.reset_slot(slot);
-        }
     }
 
     #[inline]
