@@ -69,8 +69,17 @@ impl PleTable {
                 after(s, tok, ctx);
             }
         }
-        let table = self.mmap.as_slice();
         let h_buf = &mut h_buf[ready * 16 * self.row_dim..];
+        if let Some(rc) = &self.rowcache {
+            return super::ple_rowcache::decode_rows_via_rowcache(
+                rc,
+                row_offs,
+                self.row_dim,
+                &self.decoder,
+                h_buf,
+            );
+        }
+        let table = self.mmap.as_slice();
         if decodes_in_parallel(&self.mmap, left, warming_up) {
             decode_ple_rows_parallel(table, row_offs, self.row_dim, &self.decoder, h_buf)
         } else {
