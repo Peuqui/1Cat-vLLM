@@ -157,7 +157,7 @@ impl PdRole {
 }
 
 /// Strongly-typed SGLang-aligned scheduler & unified prefix-cache configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SchedulerPolicyConfig {
     /// Bound interactive PP queueing and overlap mixed standard/speculative decode.
     #[serde(default)]
@@ -215,6 +215,9 @@ pub struct SchedulerPolicyConfig {
     /// wait (`--no-gather-prompts` turns it off). Without a pipeline only.
     #[serde(default = "default_gather_prompts")]
     pub gather_prompts: bool,
+    /// Engram Graft Layer-1 (CLI-only; carried here to keep `EngineConfig` at <= 25 fields).
+    #[serde(skip)]
+    pub engram_graft: Option<crate::EngramGraftConfig>,
 }
 
 /// Largest accepted `decode_yield_rounds`: beyond it a long prompt waits for whole answers.
@@ -264,6 +267,7 @@ impl Default for SchedulerPolicyConfig {
             prefill_burst_chunks: None,
             gather_prompts: true,
             topology: TopologyConfig::default(),
+            engram_graft: None,
         }
     }
 }

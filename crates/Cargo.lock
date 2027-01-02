@@ -1404,6 +1404,7 @@ dependencies = [
  "onecat-weights",
  "rayon",
  "serde_json",
+ "tokenizers",
  "tracing",
 ]
 
