@@ -426,8 +426,7 @@ impl LocalPpStagePool {
         let graph_abort = Arc::new(AtomicBool::new(false));
         let recv_ok = Arc::new(AtomicBool::new(true));
         let lockstep_failed_gen = Arc::new(AtomicU64::new(0));
-        // The stage's ranks are threads of this process: a host tensor they all hold alike is pinned
-        // once.
+        // The ranks are threads of this process: a host tensor they all hold alike is pinned once.
         let host_shared = Arc::new(SharedHostTensors::default());
         let (init_tx, init_rx) = std_mpsc::channel::<Result<StageRankInit>>();
         let cmd_bus = Arc::new(StageCmdBus::new(world_size));
