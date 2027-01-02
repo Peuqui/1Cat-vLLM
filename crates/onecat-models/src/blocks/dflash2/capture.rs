@@ -14,7 +14,7 @@ use tracing::info;
 
 use crate::blocks::{HotQpnDraftHead, PackedQpnWeight, UnifiedLmHead, require_comm};
 
-use super::weights::pack_m8_concat;
+use super::linear::pack_m8_concat;
 use super::{DFlash2Shared, SharedDFlash2Engine};
 
 impl DFlash2Shared {
