@@ -369,6 +369,7 @@ fn round_input(case: &Case) -> MtpRoundInput {
         rope_pos_deltas: Vec::new(),
         draft_sampling: Vec::new(),
         plain: false,
+        lora_adapter_ids: Vec::new(),
     }
 }
 
