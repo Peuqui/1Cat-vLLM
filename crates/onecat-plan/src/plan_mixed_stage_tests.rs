@@ -2,7 +2,6 @@
 // Copyright (c) 2025-2026 1CatAI and contributors
 // Plans of pipelines whose stages have different tensor-parallel widths.
 
-use crate::plan::{resolve_on_volta, resolve_on_volta_with};
 use serde_json::json;
 
 use super::*;
